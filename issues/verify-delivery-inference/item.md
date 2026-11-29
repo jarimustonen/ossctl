@@ -2,9 +2,11 @@
 created: 2026-11-29
 updated: 2026-11-29
 type: bug
-status: open
+status: cannot-reproduce
 priority: normal
 lane: unlaned
+closed: 2026-11-29
+closed_by: conductor
 ---
 
 # Does release verify judge gh-releases delivery by asset count?
