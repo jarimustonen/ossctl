@@ -166,6 +166,27 @@ pub trait ProgressSink {
     /// Handle an advisory verify-wait update. Unlike [`Self::event`], this is not
     /// a durable release fact. The default keeps existing sinks compatible.
     fn verify_wait(&mut self, _progress: &VerifyWaitProgress) {}
+
+    /// Handle an advisory note that verify attempted to repair a destination
+    /// (today: a cargo-dist Release missing only `dist-manifest.json`). Like
+    /// [`Self::verify_wait`] it is not a journal fact; the journal records the
+    /// re-observed verdict. The default keeps existing sinks compatible.
+    fn verify_repair(&mut self, _repair: &VerifyRepairNotice) {}
+}
+
+/// What verify did about a destination it could repair. Emitted once per attempt.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct VerifyRepairNotice {
+    /// Stable id of the target whose destination was repaired.
+    pub target: String,
+    /// The destination acted on.
+    pub destination: String,
+    /// `true` when the repair was applied; `false` when it was refused.
+    pub repaired: bool,
+    /// The GitHub Actions run whose artifact supplied the repair, when resolved.
+    pub run_id: Option<u64>,
+    /// Human-readable account of what was done or why it was not.
+    pub detail: String,
 }
 
 /// Advisory progress emitted at a bounded cadence while verify waits for a
@@ -1875,6 +1896,100 @@ fn observe_delegated_destination_once(
     );
 }
 
+/// How many times one verify invocation tries to repair a cargo-dist Release that
+/// lacks only `dist-manifest.json`. One attempt normally suffices; the spare ones
+/// absorb a transient artifact or upload failure without hammering GitHub for the
+/// whole verify window. A resume starts a fresh budget.
+const DIST_MANIFEST_REPAIR_ATTEMPTS: u32 = 3;
+
+fn is_cargo_dist_release(state: &DelegatedDestinationState<'_>) -> bool {
+    let target = &state.target.input.target;
+    target.adapter == Adapter::CargoDist && target.registry != Registry::Homebrew
+}
+
+/// Repair a green cargo-dist release whose Release lacks only `dist-manifest.json`
+/// (see [`super::dist_manifest_repair`]), then re-observe every unsettled
+/// cargo-dist Release target through the ordinary verify path. Returns whether an
+/// attempt was made, so the caller can bound attempts. All cargo-dist targets of
+/// one cut share one Release, so a single attempt covers them all.
+fn repair_missing_dist_manifests(
+    ctx: &EffectCtx<'_>,
+    plan: &ReleasePlan,
+    states: &mut [DelegatedDestinationState<'_>],
+    sink: &mut dyn ProgressSink,
+) -> bool {
+    use super::dist_manifest_repair::{repair_missing_dist_manifest, ManifestRepair};
+    let Some(state) = states.iter().find(|state| {
+        !state.settled && state.outcome == VerifyOutcome::Missing && is_cargo_dist_release(state)
+    }) else {
+        return false;
+    };
+    let target = state.target.id.clone();
+    let destination = delegated_destination_label(plan, &state.target.input);
+    let (repaired, run_id, detail) =
+        match repair_missing_dist_manifest(ctx, &plan.version, &state.target.input.package) {
+            ManifestRepair::NotApplicable => return false,
+            ManifestRepair::Refused { run_id, detail } => (
+                false,
+                run_id,
+                format!("did not repair the missing dist-manifest.json: {detail}"),
+            ),
+            ManifestRepair::Repaired { run_id } => (
+                true,
+                Some(run_id),
+                format!(
+                    "uploaded dist-manifest.json from artifact `{}` of the green release run {run_id}, because the Release had been published without it",
+                    super::dist_manifest_repair::DIST_MANIFEST_ARTIFACT
+                ),
+            ),
+        };
+    sink.verify_repair(&VerifyRepairNotice {
+        target,
+        destination,
+        repaired,
+        run_id,
+        detail,
+    });
+    if repaired {
+        for state in states
+            .iter_mut()
+            .filter(|state| !state.settled && is_cargo_dist_release(state))
+        {
+            observe_delegated_destination_once(ctx, plan, state);
+        }
+    }
+    true
+}
+
+/// Forwards every progress callback and remembers the last refused repair per
+/// target, so a verify failure can say why the engine did not repair it. Under
+/// `--json` the advisory stream is silent, and the fatal error is the one place
+/// a machine caller reads that reason.
+struct RepairRefusalMemo<'a, 'b> {
+    inner: &'a mut dyn ProgressSink,
+    refusals: &'b mut std::collections::HashMap<String, String>,
+}
+
+impl ProgressSink for RepairRefusalMemo<'_, '_> {
+    fn event(&mut self, event: &JournalEvent) {
+        self.inner.event(event);
+    }
+
+    fn verify_wait(&mut self, progress: &VerifyWaitProgress) {
+        self.inner.verify_wait(progress);
+    }
+
+    fn verify_repair(&mut self, repair: &VerifyRepairNotice) {
+        if repair.repaired {
+            self.refusals.remove(&repair.target);
+        } else {
+            self.refusals
+                .insert(repair.target.clone(), repair.detail.clone());
+        }
+        self.inner.verify_repair(repair);
+    }
+}
+
 /// Poll all unresolved CI-owned destinations once per round under the remaining
 /// shared barrier window. Round-robin polling prevents plan order from starving a
 /// later registry or tap and preserves each destination's accumulated truth.
@@ -1901,9 +2016,15 @@ fn verify_delegated_destinations(
     if states.is_empty() {
         return std::collections::HashMap::new();
     }
+    let mut repair_attempts = 0;
     loop {
         for state in states.iter_mut().filter(|state| !state.settled) {
             observe_delegated_destination_once(ctx, plan, state);
+        }
+        if repair_attempts < DIST_MANIFEST_REPAIR_ATTEMPTS
+            && repair_missing_dist_manifests(ctx, plan, &mut states, sink)
+        {
+            repair_attempts += 1;
         }
         if states.iter().all(|state| state.settled) {
             break;
@@ -2009,7 +2130,12 @@ fn verify_phase(
             };
         }
     }
+    let mut repair_refusals = std::collections::HashMap::new();
     let delegated_outcomes = if mode == VerifyMode::CompletionBarrier {
+        let mut memo = RepairRefusalMemo {
+            inner: &mut *sink,
+            refusals: &mut repair_refusals,
+        };
         verify_delegated_destinations(
             &verify_ctx,
             plan,
@@ -2017,7 +2143,7 @@ fn verify_phase(
             &journal.state().delegated,
             &journal.state().verified,
             &mut window,
-            sink,
+            &mut memo,
         )
     } else {
         std::collections::HashMap::new()
@@ -2089,10 +2215,12 @@ fn verify_phase(
                 "could not observe {} at its destination",
                 tp.id
             ))),
-            VerifyOutcome::Missing => Some(DelegatedVerifyFailure::Unknown(format!(
-                "{} is missing at its destination",
-                tp.id
-            ))),
+            VerifyOutcome::Missing => Some(DelegatedVerifyFailure::Unknown(match repair_refusals
+                .get(&tp.id)
+            {
+                Some(refusal) => format!("{} is missing at its destination; {refusal}", tp.id),
+                None => format!("{} is missing at its destination", tp.id),
+            })),
             VerifyOutcome::Conflicts => Some(DelegatedVerifyFailure::Unknown(format!(
                 "{} conflicts with its recorded receipt",
                 tp.id

@@ -14,6 +14,7 @@ pub mod bump;
 pub mod bump_exec;
 pub mod coordinator;
 pub mod delegated;
+pub mod dist_manifest_repair;
 pub mod distribution;
 pub mod journal;
 pub mod plan;

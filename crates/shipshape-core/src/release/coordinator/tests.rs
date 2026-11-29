@@ -635,6 +635,7 @@ impl Tagger for FakeTagger {
 struct RecordingSink {
     kinds: Vec<EventKind>,
     waits: Vec<VerifyWaitProgress>,
+    repairs: Vec<VerifyRepairNotice>,
 }
 impl ProgressSink for RecordingSink {
     fn event(&mut self, event: &JournalEvent) {
@@ -643,6 +644,10 @@ impl ProgressSink for RecordingSink {
 
     fn verify_wait(&mut self, progress: &VerifyWaitProgress) {
         self.waits.push(progress.clone());
+    }
+
+    fn verify_repair(&mut self, repair: &VerifyRepairNotice) {
+        self.repairs.push(repair.clone());
     }
 }
 
@@ -5215,4 +5220,190 @@ fn a_full_cut_against_an_unreachable_registry_fails_verify_as_unknown() {
         tagger.calls()
     );
     assert_ne!(journal.state().status, RunStatus::Completed);
+}
+
+// ── Missing dist-manifest.json repair (release-omits-dist-manifest) ─────────
+
+/// A green cargo-dist run whose Release came out without `dist-manifest.json`
+/// (GitHub's artifact listing left out the artifact the host job had just
+/// uploaded). Release views omit the manifest until the engine uploads it; the
+/// run's `artifacts-dist-manifest` artifact is intact. Everything else is
+/// served by [`FakeCmd`].
+struct ManifestlessRelease {
+    inner: FakeCmd,
+    /// Release assets other than the manifest.
+    assets: Vec<&'static str>,
+    uploaded: Cell<bool>,
+}
+
+impl ManifestlessRelease {
+    fn new(assets: Vec<&'static str>) -> Self {
+        Self {
+            inner: FakeCmd::new().crate_version("1.0.0"),
+            assets,
+            uploaded: Cell::new(false),
+        }
+    }
+
+    fn uploads(&self) -> Vec<String> {
+        self.inner
+            .calls()
+            .into_iter()
+            .filter(|call| call.starts_with("gh release upload"))
+            .collect()
+    }
+}
+
+impl CommandRunner for ManifestlessRelease {
+    fn run(&self, program: &str, args: &[&str], cwd: &Path) -> io::Result<CommandOutput> {
+        if program == "gh" && args.starts_with(&["release", "view"]) && args.contains(&"--json") {
+            self.inner.run(program, args, cwd)?;
+            let mut assets = self.assets.clone();
+            if self.uploaded.get() {
+                assets.push("dist-manifest.json");
+            }
+            let assets = assets
+                .iter()
+                .map(|name| format!(r#"{{"name":"{name}"}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            return Ok(CommandOutput {
+                status: Some(0),
+                stdout: format!(
+                    r#"{{"tagName":"{}","isDraft":false,"assets":[{assets}]}}"#,
+                    args[2]
+                ),
+                stderr: String::new(),
+            });
+        }
+        if program == "gh" && args.starts_with(&["run", "download"]) {
+            self.inner.run(program, args, cwd)?;
+            let dir = args[args.iter().position(|arg| *arg == "--dir").unwrap() + 1];
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(
+                Path::new(dir).join("dist-manifest.json"),
+                r#"{"announcement_tag":"v1.0.0","releases":[{"app_name":"tool","app_version":"1.0.0","artifacts":["tool-aarch64-apple-darwin.tar.xz","tool-aarch64-unknown-linux-musl.tar.xz","tool-x86_64-unknown-linux-musl.tar.xz"]}]}"#,
+            )?;
+            return Ok(CommandOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        if program == "gh" && args.starts_with(&["release", "upload"]) {
+            self.inner.run(program, args, cwd)?;
+            self.uploaded.set(true);
+            return Ok(CommandOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
+        self.inner.run(program, args, cwd)
+    }
+}
+
+const TOOL_ARCHIVES: [&str; 3] = [
+    "tool-aarch64-apple-darwin.tar.xz",
+    "tool-aarch64-unknown-linux-musl.tar.xz",
+    "tool-x86_64-unknown-linux-musl.tar.xz",
+];
+
+#[test]
+fn a_green_release_missing_only_its_manifest_is_repaired_and_the_cut_completes() {
+    let store = FakeStore::default();
+    let clock = FakeClock(Cell::new(1000));
+    let idgen = FakeIdGen("RUN01".into());
+    let cmd = ManifestlessRelease::new(TOOL_ARCHIVES.to_vec());
+    let reg = cmd.inner.registry();
+    let tagger = FakeTagger::new();
+    let root = PathBuf::from("/repo");
+    let ctx = EffectCtx {
+        runner: &cmd,
+        clock: &clock,
+        registry: &reg,
+        repo_root: &root,
+        artifacts: &EMPTY_ARTIFACTS,
+    };
+    let mut sink = RecordingSink::default();
+    let plan = ReleasePlan {
+        targets: vec![
+            plan_target(Ecosystem::Rust, Registry::CratesIo, Adapter::CargoPublish),
+            plan_target(Ecosystem::Rust, Registry::GhReleases, Adapter::CargoDist),
+        ],
+        ..ci_publish_plan()
+    };
+    let ids = crate::release::journal_target_ids(&plan.targets);
+    let mut journal = Journal::create(
+        &store,
+        &clock,
+        &idgen,
+        paths(),
+        "p".into(),
+        "1.0.0".into(),
+        ids.clone(),
+    )
+    .unwrap();
+    execute(&mut journal, &plan, &ctx, &tagger, &mut sink).unwrap();
+
+    let state = journal.state();
+    assert_eq!(state.status, RunStatus::Completed);
+    assert_eq!(state.verified.get(&ids[1]), Some(&VerifyOutcome::Matches));
+    let uploads = cmd.uploads();
+    assert_eq!(uploads.len(), 1, "{uploads:?}");
+    assert!(uploads[0].starts_with("gh release upload v1.0.0 -- "));
+    assert!(uploads[0].ends_with("dist-manifest.json"));
+    assert_eq!(sink.repairs.len(), 1, "{:?}", sink.repairs);
+    let notice = &sink.repairs[0];
+    assert!(notice.repaired);
+    assert_eq!(notice.target, ids[1]);
+    assert_eq!(notice.run_id, Some(42));
+    assert!(notice.detail.contains("artifacts-dist-manifest"));
+    // Repaired on the first observation, not after waiting out the window.
+    assert!(sink.waits.iter().all(|wait| wait.target != ids[1]));
+}
+
+#[test]
+fn a_release_missing_other_assets_is_not_repaired_and_verify_stays_red() {
+    let clock = FakeClock(Cell::new(1000));
+    let runner = ManifestlessRelease::new(TOOL_ARCHIVES[..2].to_vec());
+    let registry = UnreachableRegistry;
+    let context = EffectCtx {
+        runner: &runner,
+        clock: &clock,
+        registry: &registry,
+        repo_root: Path::new("/repo"),
+        artifacts: &EMPTY_ARTIFACTS,
+    };
+    let plan = ReleasePlan {
+        targets: vec![plan_target(
+            Ecosystem::Rust,
+            Registry::GhReleases,
+            Adapter::CargoDist,
+        )],
+        ..ci_publish_plan()
+    };
+    let targets = resolve_target_plans(&plan).unwrap();
+    let delegated = targets.iter().map(|target| target.id.clone()).collect();
+    let mut window = DelegatedVerifyWindow::new(&context);
+    let mut sink = RecordingSink::default();
+
+    let outcomes = verify_delegated_destinations(
+        &context,
+        &plan,
+        &targets,
+        &delegated,
+        &std::collections::BTreeMap::new(),
+        &mut window,
+        &mut sink,
+    );
+
+    assert_eq!(outcomes[&targets[0].id], VerifyOutcome::Missing);
+    assert!(runner.uploads().is_empty());
+    let attempts = usize::try_from(DIST_MANIFEST_REPAIR_ATTEMPTS).unwrap();
+    assert_eq!(sink.repairs.len(), attempts, "{:?}", sink.repairs);
+    assert!(sink.repairs.iter().all(|notice| !notice.repaired
+        && notice
+            .detail
+            .contains("tool-x86_64-unknown-linux-musl.tar.xz")));
 }

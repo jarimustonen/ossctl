@@ -240,7 +240,14 @@ Homebrew formula where it owns the tap), verify, advance-branch. Nothing is tagg
 until every publish has succeeded. Verify observes each destination (registry index,
 Release assets, tap formula); a target that CI publishes is watched with a bounded
 wait, around twenty minutes, because a destination that cannot be observed is not
-green. Advance-branch fast-forwards the remote default branch to the release commit
+green. One gap verify closes itself: when the cargo-dist run is green and its Release
+lacks only `dist-manifest.json` (GitHub's artifact listing can miss the artifact the
+`host` job uploaded a second earlier), the cut or resume uploads the manifest from that
+run's `artifacts-dist-manifest` artifact, re-verifies, and says so in text output as
+`repaired:` (with `--json` the stream shows only the target's `matches` verdict). It
+uploads nothing when anything else is missing or the manifest does not match the tag,
+and the verify error then says why; that Release needs a person.
+Advance-branch fast-forwards the remote default branch to the release commit
 and never force-pushes; if the branch diverged or the push was refused, the run stays
 resumable at that phase and the fix is to resolve the cause and resume, not to push
 or retag by hand.

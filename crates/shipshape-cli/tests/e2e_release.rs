@@ -364,6 +364,14 @@ fi
 
     assert_eq!(cut.status.code(), Some(2));
     assert_eq!(error_code(&cut), "release_failed");
+    // The run artifact holds no manifest here, so the engine must not have touched
+    // the Release, and the fatal error says why it did not repair it.
+    let stderr = String::from_utf8_lossy(&cut.stderr);
+    assert!(
+        stderr.contains("did not repair the missing dist-manifest.json"),
+        "{stderr}"
+    );
+    assert!(!shims.log().contains("gh <release> <upload>"));
     let run_id = only_run_id(&repo);
     let journal = fs::read_to_string(repo.journal_dir().join(&run_id).join("journal.jsonl"))
         .expect("read journal");
@@ -388,6 +396,61 @@ fi
     assert_eq!(report["data"]["summary"]["missing"], 1);
     assert_eq!(report["data"]["targets"][0]["outcome"], "missing");
     shims.assert_called("gh");
+}
+
+#[test]
+fn green_release_missing_only_its_manifest_is_repaired_from_the_run_artifact() {
+    let repo = TempRepo::new("approved");
+    repo.use_cargo_dist_target();
+    let shims = Shims::new();
+    shims.set_script(
+        "gh",
+        r#"#!/bin/sh
+printf 'gh' >> "$SHIM_DIR/log"
+for arg in "$@"; do printf ' <%s>' "$arg" >> "$SHIM_DIR/log"; done
+printf '\n' >> "$SHIM_DIR/log"
+manifest='{"announcement_tag":"v0.1.0","releases":[{"app_name":"e2e-fixture","app_version":"0.1.0","artifacts":["e2e-fixture-aarch64-apple-darwin.tar.xz"]}]}'
+if [ "$1 $2" = "run list" ]; then
+  sha=$(git rev-parse HEAD)
+  printf '[{"databaseId":42,"status":"completed","conclusion":"success","headBranch":"v0.1.0","headSha":"%s","url":"https://example/actions/runs/42"}]' "$sha"
+elif [ "$1 $2" = "release view" ]; then
+  if [ -f "$SHIM_DIR/uploaded" ]; then
+    printf '{"tagName":"v0.1.0","isDraft":false,"assets":[{"name":"e2e-fixture-aarch64-apple-darwin.tar.xz"},{"name":"dist-manifest.json"}]}'
+  else
+    printf '{"tagName":"v0.1.0","isDraft":false,"assets":[{"name":"e2e-fixture-aarch64-apple-darwin.tar.xz"}]}'
+  fi
+elif [ "$1 $2" = "run download" ]; then
+  [ "$3 $4 $5 $6" = "42 --name artifacts-dist-manifest --dir" ] || exit 1
+  mkdir -p "$7" && printf '%s' "$manifest" > "$7/dist-manifest.json"
+elif [ "$1 $2" = "release upload" ]; then
+  [ "$3 $4" = "v0.1.0 --" ] && [ -f "$5" ] || exit 1
+  touch "$SHIM_DIR/uploaded"
+elif [ "$1 $2" = "release download" ]; then
+  [ -f "$SHIM_DIR/uploaded" ] || exit 1
+  printf '%s' "$manifest"
+else
+  printf '{}'
+fi
+"#,
+    );
+    let plan = plan_id(&repo, &shims);
+
+    let cut = repo.run(&shims, &["release", "cut", "--plan", &plan]);
+
+    let stdout = String::from_utf8_lossy(&cut.stdout);
+    assert!(cut.status.success(), "cut failed: {cut:?}");
+    assert!(
+        stdout.contains("repaired: rust")
+            && stdout.contains("artifacts-dist-manifest")
+            && stdout.contains("run 42"),
+        "the repair must be reported: {stdout}"
+    );
+    let uploads = shims
+        .log()
+        .lines()
+        .filter(|line| line.starts_with("gh <release> <upload>"))
+        .count();
+    assert_eq!(uploads, 1, "{}", shims.log());
 }
 
 #[test]

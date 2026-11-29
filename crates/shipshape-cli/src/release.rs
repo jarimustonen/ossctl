@@ -20,7 +20,9 @@ use shipshape_core::protocol::journal::{
 use shipshape_core::protocol::plan::ReleasePlan;
 use shipshape_core::protocol::reconcile::ReconcileReport;
 use shipshape_core::release::adapters::{verification_artifacts, EffectCtx, EMPTY_ARTIFACTS};
-use shipshape_core::release::coordinator::{self, CutError, ProgressSink, VerifyWaitProgress};
+use shipshape_core::release::coordinator::{
+    self, CutError, ProgressSink, VerifyRepairNotice, VerifyWaitProgress,
+};
 use shipshape_core::release::distribution::{
     delegated_publish_workflow_warnings, find_undeclared_distribution, UndeclaredDistribution,
 };
@@ -2621,6 +2623,37 @@ impl<W: Write> ProgressSink for StreamSink<W> {
             self.stopped = true;
         }
     }
+
+    fn verify_repair(&mut self, repair: &VerifyRepairNotice) {
+        // Same channel discipline as verify_wait: JSONL stdout carries only
+        // durable JournalEvent facts and stderr stays fatal-only under --json. A
+        // refused repair reaches JSON callers through the verify error envelope;
+        // a successful one through the target's journalled `matches` verdict.
+        if self.stopped || self.json {
+            return;
+        }
+        let line = render_verify_repair(repair);
+        if writeln!(self.out, "  {line}")
+            .and_then(|()| self.out.flush())
+            .is_err()
+        {
+            self.stopped = true;
+        }
+    }
+}
+
+fn render_verify_repair(repair: &VerifyRepairNotice) -> String {
+    format!(
+        "{}: {} — {}: {}",
+        if repair.repaired {
+            "repaired"
+        } else {
+            "repair refused"
+        },
+        repair.target,
+        repair.destination,
+        repair.detail
+    )
 }
 
 /// Emit the `run_created` fact to the stream before the coordinator runs, so the
@@ -3398,6 +3431,38 @@ mod tests {
         assert!(text.contains("tool@crates.io"));
         assert!(text.contains("crates.io registry tool@1.0.0"));
         assert!(text.contains("60s elapsed, 1140s remaining"));
+    }
+
+    #[test]
+    fn stream_sink_renders_a_verify_repair_in_text_and_keeps_it_out_of_jsonl() {
+        let notice = VerifyRepairNotice {
+            target: "rust:tool:gh-releases".into(),
+            destination: "GitHub Release v1.0.0 assets for tool".into(),
+            repaired: true,
+            run_id: Some(46),
+            detail: "uploaded dist-manifest.json from artifact `artifacts-dist-manifest`".into(),
+        };
+        let mut json = Vec::new();
+        StreamSink::new(&mut json, true).verify_repair(&notice);
+        assert!(
+            json.is_empty(),
+            "an advisory repair must not enter the JournalEvent JSONL stream"
+        );
+
+        let mut text = Vec::new();
+        StreamSink::new(&mut text, false).verify_repair(&notice);
+        let text = String::from_utf8(text).unwrap();
+        assert!(
+            text.starts_with("  repaired: rust:tool:gh-releases"),
+            "{text}"
+        );
+        assert!(text.contains("artifacts-dist-manifest"));
+
+        let refused = VerifyRepairNotice {
+            repaired: false,
+            ..notice
+        };
+        assert!(render_verify_repair(&refused).starts_with("repair refused: "));
     }
 
     /// A minimal `Parser` wrapper so `AbandonArgs` can be exercised through clap's

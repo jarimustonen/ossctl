@@ -48,23 +48,28 @@ struct GithubAsset {
     name: String,
 }
 
+/// The slice of cargo-dist's `dist-manifest.json` the engine reads: the tag the
+/// manifest announces and, per app, the artifact file names it uploads.
 #[derive(Deserialize)]
-struct DistManifest {
-    announcement_tag: String,
-    releases: Vec<DistRelease>,
+pub(crate) struct DistManifest {
+    pub(crate) announcement_tag: String,
+    pub(crate) releases: Vec<DistRelease>,
 }
 
 #[derive(Deserialize)]
-struct DistRelease {
-    app_name: String,
-    app_version: String,
-    artifacts: Vec<String>,
+pub(crate) struct DistRelease {
+    pub(crate) app_name: String,
+    pub(crate) app_version: String,
+    pub(crate) artifacts: Vec<String>,
 }
+
+/// cargo-dist's machine-readable inventory, uploaded to every Release it creates.
+pub(crate) const DIST_MANIFEST: &str = "dist-manifest.json";
 
 /// Read the published GitHub Release at the stable `v<version>` tag. A malformed
 /// response or command failure is an unobservable destination (`Unknown`), never
 /// evidence that a Release is absent.
-fn release_asset_names(
+pub(crate) fn release_asset_names(
     ctx: &EffectCtx<'_>,
     version: &str,
 ) -> Result<BTreeSet<String>, VerifyOutcome> {
@@ -134,7 +139,7 @@ pub(super) fn observe_cargo_dist_release(
     version: &str,
     package: &str,
 ) -> VerifyOutcome {
-    const MANIFEST: &str = "dist-manifest.json";
+    const MANIFEST: &str = DIST_MANIFEST;
     let observed = match release_asset_names(ctx, version) {
         Ok(observed) => observed,
         Err(outcome) => return outcome,
