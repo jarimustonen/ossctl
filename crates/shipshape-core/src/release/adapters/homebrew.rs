@@ -575,10 +575,10 @@ impl HomebrewAdapter {
     /// "add a formula" CLI; a new formula *is* a committed file, so `run_all`
     /// (which only *runs processes*) cannot express it. It is deliberately scoped:
     /// it writes exactly one file into a private, unpredictable [`Self::fresh_workdir`]
-    /// the calling path just cloned into. A general filesystem port on `EffectCtx`
-    /// is the cleaner long-term home (issue `homebrew-adapter-fs-port`); until then
-    /// this is mapped to a distinct [`AdapterError::Filesystem`] so the effect is
-    /// explicit, not hidden.
+    /// the calling path just cloned into. It is mapped to a distinct
+    /// [`AdapterError::Filesystem`] so the effect is explicit, not hidden. Should a
+    /// second adapter need a direct filesystem effect, a general filesystem port on
+    /// `EffectCtx` becomes the better home for both.
     ///
     /// [`WriteMode`] gates the open semantics:
     /// - [`WriteMode::CreateNew`] (the create path) uses **create-new** (`O_EXCL`)

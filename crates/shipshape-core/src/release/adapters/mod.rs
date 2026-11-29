@@ -60,9 +60,9 @@ use crate::protocol::release::{
 /// existing regular file the path first verified via `symlink_metadata`, never
 /// following a symlink or creating). Both writes are confined to a private,
 /// unpredictable scratch checkout the path just cloned, and they are the sole
-/// direct-fs effects in the layer. A general filesystem port on this context is the
-/// cleaner long-term home (tracked as issue `homebrew-adapter-fs-port`); until then
-/// the exception is deliberate and local.
+/// direct-fs effects in the layer. The exception is deliberate and local; a general
+/// filesystem port on this context becomes the better home if a second adapter ever
+/// needs a direct filesystem effect.
 pub struct EffectCtx<'a> {
     /// Runs external commands (package-manager / registry CLIs). The single
     /// seam an adapter shells out through.
