@@ -3,11 +3,18 @@ created: 2026-11-28
 updated: 2026-11-29
 type: bug
 reporter: pi-conductor
-status: open
+status: fixed
 priority: normal
 provenance: agent
 source_ref: agent:taskfleet-conductor/release:v0.23.0/dist-manifest-missing
 lane: unlaned
+closed: 2026-11-29
+closed_by: worker
+commits:
+- hash: 16e1bfb
+  summary: repair a green cargo-dist Release missing only dist-manifest.json
+- hash: f8539eb
+  summary: refuse the repair when a run holds two manifest artifacts
 ---
 
 # Green cargo-dist release omits dist-manifest.json; verify stops on gh-releases
@@ -29,3 +36,9 @@ In the `host` job, `actions/upload-artifact@v7` uploads `artifacts-dist-manifest
 ## Expected
 
 A green release workflow never leaves the gh-releases target unreconcilable. Options: the engine recognises a release whose only missing asset is `dist-manifest.json` and offers or performs the recovery from the host job's artifact; or the generated workflow copies `dist-manifest.json` into `artifacts/` directly instead of relying on the round trip (needs a cargo-dist-compatible way, since `dist generate --check` rejects hand edits); or check upstream cargo-dist for a fix.
+
+## Resolution
+
+### 2026-11-29T18:54:03Z · @worker
+
+No upstream fix exists (cargo-dist 0.33.1/0.34.0 keep the host job's upload-then-download order; several downstream projects hit the same race in November 2026). Fixed in the engine: during `release cut`/`resume` verify, when the cargo-dist release run is green, the Release is published, the run holds exactly one unexpired `artifacts-dist-manifest` artifact whose manifest announces this tag and package@version, and every other asset that manifest names is already on the Release, shipshape uploads that manifest (no --clobber), re-verifies through the normal manifest-vs-assets check, and prints `repaired:` in text output. Any other gap uploads nothing, and the verify error says why. `release verify` stays read-only. Usable from the next shipshape release; downstream repos need no workflow change.
