@@ -33,6 +33,9 @@ fn manifest(tag: &str, version: &str) -> String {
     )
 }
 
+const ONE_LIVE_ARTIFACT: &str =
+    r#"{"total_count":1,"artifacts":[{"name":"artifacts-dist-manifest","expired":false}]}"#;
+
 fn release_view(assets: &[&str]) -> String {
     let assets = assets
         .iter()
@@ -50,6 +53,8 @@ struct Github {
     run_status: &'static str,
     /// `None`: the artifact download fails; `Some(text)`: it writes this manifest.
     artifact: Option<String>,
+    /// The run's artifact list for the manifest name, as the GitHub API returns it.
+    artifact_list: &'static str,
     upload_ok: bool,
     calls: RefCell<Vec<String>>,
 }
@@ -63,6 +68,7 @@ impl Github {
             run_conclusion: "success",
             run_status: "completed",
             artifact: Some(manifest("v1.0.0", "1.0.0")),
+            artifact_list: ONE_LIVE_ARTIFACT,
             upload_ok: true,
             calls: RefCell::new(Vec::new()),
         }
@@ -113,6 +119,13 @@ impl CommandRunner for Github {
                 r#"{{"status":"completed","conclusion":"{}","url":"https://example/run/46","jobs":[]}}"#,
                 self.run_conclusion
             )),
+            ("gh", ["api", endpoint]) => {
+                assert_eq!(
+                    *endpoint,
+                    "repos/{owner}/{repo}/actions/runs/46/artifacts?name=artifacts-dist-manifest&per_page=100"
+                );
+                ok(self.artifact_list)
+            }
             ("gh", ["run", "download", run, "--name", name, "--dir", dir]) => {
                 assert_eq!(*run, "46");
                 assert_eq!(*name, DIST_MANIFEST_ARTIFACT);
@@ -280,4 +293,27 @@ fn a_failed_upload_is_reported_not_claimed() {
         panic!("expected a refusal");
     };
     assert!(detail.contains("already exists"), "{detail}");
+}
+
+#[test]
+fn a_rerun_with_two_live_manifest_artifacts_is_refused() {
+    let github = Github {
+        artifact_list: r#"{"total_count":2,"artifacts":[{"name":"artifacts-dist-manifest","expired":false},{"name":"artifacts-dist-manifest","expired":false}]}"#,
+        ..Github::incident()
+    };
+    let ManifestRepair::Refused { detail, .. } = repair(&github) else {
+        panic!("expected a refusal");
+    };
+    assert!(detail.contains("2 unexpired"), "{detail}");
+    assert!(github.calls_starting("gh run download").is_empty());
+    assert!(github.calls_starting("gh release upload").is_empty());
+}
+
+#[test]
+fn an_expired_earlier_artifact_does_not_block_the_live_one() {
+    let github = Github {
+        artifact_list: r#"{"total_count":2,"artifacts":[{"name":"artifacts-dist-manifest","expired":true},{"name":"artifacts-dist-manifest","expired":false}]}"#,
+        ..Github::incident()
+    };
+    assert_eq!(repair(&github), ManifestRepair::Repaired { run_id: 46 });
 }

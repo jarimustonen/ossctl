@@ -5276,6 +5276,14 @@ impl CommandRunner for ManifestlessRelease {
                 stderr: String::new(),
             });
         }
+        if program == "gh" && args.starts_with(&["api"]) && args[1].contains("/artifacts?") {
+            self.inner.run(program, args, cwd)?;
+            return Ok(CommandOutput {
+                status: Some(0),
+                stdout: r#"{"total_count":1,"artifacts":[{"name":"artifacts-dist-manifest","expired":false}]}"#.into(),
+                stderr: String::new(),
+            });
+        }
         if program == "gh" && args.starts_with(&["run", "download"]) {
             self.inner.run(program, args, cwd)?;
             let dir = args[args.iter().position(|arg| *arg == "--dir").unwrap() + 1];

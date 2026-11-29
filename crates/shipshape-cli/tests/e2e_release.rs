@@ -364,7 +364,7 @@ fi
 
     assert_eq!(cut.status.code(), Some(2));
     assert_eq!(error_code(&cut), "release_failed");
-    // The run artifact holds no manifest here, so the engine must not have touched
+    // The fake GitHub confirms no manifest artifact here, so the engine must not touch
     // the Release, and the fatal error says why it did not repair it.
     let stderr = String::from_utf8_lossy(&cut.stderr);
     assert!(
@@ -419,6 +419,9 @@ elif [ "$1 $2" = "release view" ]; then
   else
     printf '{"tagName":"v0.1.0","isDraft":false,"assets":[{"name":"e2e-fixture-aarch64-apple-darwin.tar.xz"}]}'
   fi
+elif [ "$1" = "api" ]; then
+  [ "$2" = "repos/{owner}/{repo}/actions/runs/42/artifacts?name=artifacts-dist-manifest&per_page=100" ] || exit 1
+  printf '{"total_count":1,"artifacts":[{"name":"artifacts-dist-manifest","expired":false}]}'
 elif [ "$1 $2" = "run download" ]; then
   [ "$3 $4 $5 $6" = "42 --name artifacts-dist-manifest --dir" ] || exit 1
   mkdir -p "$7" && printf '%s' "$manifest" > "$7/dist-manifest.json"

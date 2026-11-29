@@ -12,8 +12,9 @@
 //!
 //! - the tagged Release exists, is published, and lacks `dist-manifest.json`;
 //! - the tag-triggered `release.yml` run for the tag's commit concluded `success`;
-//! - that run still holds the `artifacts-dist-manifest` artifact, and the manifest
-//!   in it announces this tag and this package at this version;
+//! - that run holds exactly one unexpired `artifacts-dist-manifest` artifact (a
+//!   re-run attempt could leave two that differ only in checksums), and the
+//!   manifest in it announces this tag and this package at this version;
 //! - every other artifact that manifest names is already on the Release.
 //!
 //! Only then is the run's own manifest uploaded to the Release, without
@@ -102,6 +103,7 @@ fn download_and_upload(
     scratch: &Path,
 ) -> Result<(), String> {
     let tag = format!("v{version}");
+    require_single_manifest_artifact(ctx, run_id)?;
     let run = run_id.to_string();
     let dir = scratch.to_string_lossy().to_string();
     let out = ctx
@@ -189,6 +191,54 @@ fn download_and_upload(
         ));
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct ArtifactList {
+    artifacts: Vec<ArtifactRow>,
+}
+
+#[derive(serde::Deserialize)]
+struct ArtifactRow {
+    name: String,
+    expired: bool,
+}
+
+/// A re-run attempt can leave an earlier attempt's manifest artifact beside the
+/// green attempt's, and `gh run download --name` does not say which one it takes.
+/// The two would pass every name-based check yet differ in checksums, so the
+/// repair proceeds only when the run holds exactly one live manifest artifact.
+fn require_single_manifest_artifact(ctx: &EffectCtx<'_>, run_id: u64) -> Result<(), String> {
+    let endpoint = format!(
+        "repos/{{owner}}/{{repo}}/actions/runs/{run_id}/artifacts?name={DIST_MANIFEST_ARTIFACT}&per_page=100"
+    );
+    let out = ctx
+        .runner
+        .run("gh", &["api", &endpoint], ctx.repo_root)
+        .map_err(|error| format!("could not list the artifacts of run {run_id}: {error}"))?;
+    if out.status != Some(0) {
+        return Err(format!(
+            "could not list the artifacts of run {run_id}: {}",
+            out.stderr.trim()
+        ));
+    }
+    let list: ArtifactList = serde_json::from_str(&out.stdout).map_err(|error| {
+        format!("GitHub returned an unreadable artifact list for run {run_id}: {error}")
+    })?;
+    let live = list
+        .artifacts
+        .iter()
+        .filter(|artifact| artifact.name == DIST_MANIFEST_ARTIFACT && !artifact.expired)
+        .count();
+    match live {
+        1 => Ok(()),
+        0 => Err(format!(
+            "run {run_id} holds no unexpired `{DIST_MANIFEST_ARTIFACT}` artifact"
+        )),
+        n => Err(format!(
+            "run {run_id} holds {n} unexpired `{DIST_MANIFEST_ARTIFACT}` artifacts (a re-run attempt); refusing to guess which belongs to the published archives"
+        )),
+    }
 }
 
 fn scratch_dir(run_id: u64) -> PathBuf {
