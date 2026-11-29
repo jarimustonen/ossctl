@@ -13,9 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 ### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.12.7] - 2026-11-29
+
+### Fixed
 
 - `release cut` and `release resume` no longer stop in verify when a green cargo-dist release run published its GitHub Release without `dist-manifest.json` (GitHub's artifact listing can miss the artifact the `host` job uploaded a second earlier). When the manifest is the only missing asset, verify uploads it from the run's `artifacts-dist-manifest` artifact, re-verifies, and reports `repaired:` in text output; when anything else is missing or the manifest does not match the tag, it uploads nothing and the verify error says why (`release-omits-dist-manifest`).
-<!-- oss-changelog:unreleased-end -->
 
 ## [0.12.6] - 2026-11-27
 
