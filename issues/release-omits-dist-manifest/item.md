@@ -1,12 +1,13 @@
 ---
 created: 2026-11-28
-updated: 2026-11-28
+updated: 2026-11-29
 type: bug
 reporter: pi-conductor
-status: untriaged
+status: open
 priority: normal
 provenance: agent
 source_ref: agent:taskfleet-conductor/release:v0.23.0/dist-manifest-missing
+lane: unlaned
 ---
 
 # Green cargo-dist release omits dist-manifest.json; verify stops on gh-releases
