@@ -242,6 +242,19 @@ impl FakeCmd {
         })
     }
     fn git_output(&self, args: &[&str]) -> Option<CommandOutput> {
+        // The real `git worktree remove --force` deletes the checkout; mirror it for
+        // the copy the seeded `worktree add` below materialized, so a bump test does
+        // not leave that copy in the temp directory.
+        if let ["worktree", "remove", "--force", dest] = args {
+            if self.worktree_seed.is_some() {
+                let _ = std::fs::remove_dir_all(dest);
+            }
+            return Some(CommandOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            });
+        }
         if args.first() == Some(&"cat-file") {
             return Some(CommandOutput {
                 status: Some(i32::from(self.cat_file_missing)),
@@ -1702,6 +1715,10 @@ struct WorkspaceCmd {
     /// Exact-match (not substring) so failing `… -p shipshape` cannot also catch
     /// `… -p shipshape-core`. A failed publish does **not** mark its crate published.
     fail_line: Option<String>,
+    /// Contents of every file a `git -C <dir> add <rel>` staged, read at the moment
+    /// of the `add`, so a test can inspect what was committed after the homebrew
+    /// adapter has removed its scratch tap checkout.
+    staged: RefCell<Vec<(String, String)>>,
 }
 impl WorkspaceCmd {
     fn new(world: CratesWorld) -> Self {
@@ -1709,6 +1726,7 @@ impl WorkspaceCmd {
             world,
             calls: RefCell::new(Vec::new()),
             fail_line: None,
+            staged: RefCell::new(Vec::new()),
         }
     }
     /// A runner that fails exactly the command line `line` (used to interrupt a cut
@@ -1722,11 +1740,31 @@ impl WorkspaceCmd {
     fn calls(&self) -> Vec<String> {
         self.calls.borrow().clone()
     }
+    /// The content `git add` staged for `rel` (e.g. `Formula/tool.rb`).
+    fn staged(&self, rel: &str) -> String {
+        self.staged
+            .borrow()
+            .iter()
+            .find(|(r, _)| r == rel)
+            .map_or_else(
+                || panic!("no `git add {rel}` was recorded: {:?}", self.calls()),
+                |(_, content)| content.clone(),
+            )
+    }
+    /// Record what a `git -C <dir> add <rel>` stages (see [`Self::staged`]).
+    fn record_staged(&self, program: &str, args: &[&str]) {
+        if let ("git", ["-C", dir, "add", rel]) = (program, args) {
+            if let Ok(content) = std::fs::read_to_string(Path::new(dir).join(rel)) {
+                self.staged.borrow_mut().push(((*rel).to_string(), content));
+            }
+        }
+    }
 }
 impl CommandRunner for WorkspaceCmd {
     fn run(&self, program: &str, args: &[&str], _cwd: &Path) -> io::Result<CommandOutput> {
         let line = format!("{program} {}", args.join(" "));
         self.calls.borrow_mut().push(line.clone());
+        self.record_staged(program, args);
         if program == "git" && args.starts_with(&["rev-list"]) {
             return Ok(CommandOutput {
                 status: Some(0),
@@ -2912,19 +2950,7 @@ fn shipshape_like_contract_cuts_end_to_end_across_target_classes() {
     );
     // The formula it wrote to the tap checkout carries the real post-tag sha256 the
     // dist phase computed by hashing the fetched tag archive.
-    let hb_prefix = "shipshape-homebrew-shipshape-1.2.3-";
-    let hb_dir = std::fs::read_dir(std::env::temp_dir())
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .find(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(hb_prefix))
-        })
-        .expect("the tap-write path made a scratch checkout");
-    let formula = std::fs::read_to_string(hb_dir.join("Formula/shipshape.rb"))
-        .expect("the tap-write path wrote the formula file");
+    let formula = cmd.staged("Formula/shipshape.rb");
     assert!(
         formula.contains(&format!("sha256 \"{CANNED_SHA256}\"")),
         "formula lacks the real post-tag sha256: {formula}"
@@ -2935,7 +2961,6 @@ fn shipshape_like_contract_cuts_end_to_end_across_target_classes() {
         ),
         "formula lacks the prebuilt release-asset url: {formula}"
     );
-    let _ = std::fs::remove_dir_all(&hb_dir);
 
     // Barrier ordering at the event level: publish closes → tag → dist, and the
     // homebrew finalize (a published event in the dist phase) follows the tag.

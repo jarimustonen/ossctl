@@ -39,6 +39,10 @@ struct FakeCmd {
     /// On a clone, create `<workdir>/<rel>` as a **symlink** (to a throwaway target)
     /// — for exercising the tap-write path's refusal to overwrite a non-regular file.
     clone_symlink: Option<String>,
+    /// Contents of every file a `git -C <workdir> add <rel>` staged, read at the
+    /// moment of the `add` — the bytes the adapter commits, observable after
+    /// `publish` returns even though the adapter removes its scratch checkout.
+    staged: RefCell<Vec<(String, String)>>,
 }
 
 impl FakeCmd {
@@ -52,6 +56,7 @@ impl FakeCmd {
             stdout_containing: None,
             clone_seed: None,
             clone_symlink: None,
+            staged: RefCell::new(Vec::new()),
         }
     }
     /// Seed a faked `gh repo clone` so the checkout carries `<rel>` with `content`.
@@ -95,6 +100,17 @@ impl FakeCmd {
     fn calls(&self) -> Vec<String> {
         self.calls.borrow().clone()
     }
+    /// The content `git add` staged for `rel` (e.g. `Formula/tool.rb`).
+    fn staged(&self, rel: &str) -> String {
+        self.staged
+            .borrow()
+            .iter()
+            .find(|(r, _)| r == rel)
+            .map_or_else(
+                || panic!("no `git add {rel}` was recorded: {:?}", self.calls()),
+                |(_, content)| content.clone(),
+            )
+    }
 }
 
 impl CommandRunner for FakeCmd {
@@ -133,6 +149,11 @@ impl CommandRunner for FakeCmd {
                 stdout: String::new(),
                 stderr: String::new(),
             });
+        }
+        if let ["-C", workdir, "add", rel] = args {
+            if let Ok(content) = std::fs::read_to_string(Path::new(workdir).join(rel)) {
+                self.staged.borrow_mut().push(((*rel).to_string(), content));
+            }
         }
         if let Some((needle, code, stderr)) = &self.fail_containing {
             if rendered.contains(needle) {
@@ -2343,25 +2364,22 @@ fn homebrew_artifacts(
     }
 }
 
-/// Locate the create path's private scratch checkout (now uniquely named
-/// `shipshape-homebrew-<name>-<version>-<pid>-<nanos>`) by scanning `temp_dir` for
-/// the `<name>-<version>` prefix, and read back the formula it wrote. Also
-/// returns the dir so the caller can clean it up.
-fn read_created_formula(name: &str, version: &str) -> (std::path::PathBuf, String) {
+/// Assert the publish path removed its private scratch checkout (named
+/// `shipshape-homebrew-<name>-<version>-<pid>-<nanos>`): nothing in `temp_dir`
+/// carries the `<name>-<version>` prefix once `publish` has returned.
+fn assert_scratch_checkout_removed(name: &str, version: &str) {
     let prefix = format!("shipshape-homebrew-{name}-{version}-");
-    let dir = std::fs::read_dir(std::env::temp_dir())
+    let left: Vec<_> = std::fs::read_dir(std::env::temp_dir())
         .unwrap()
         .filter_map(Result::ok)
         .map(|e| e.path())
-        .find(|p| {
+        .filter(|p| {
             p.file_name()
                 .and_then(|n| n.to_str())
                 .is_some_and(|n| n.starts_with(&prefix))
         })
-        .expect("the create path made a scratch checkout");
-    let formula = std::fs::read_to_string(dir.join(format!("Formula/{name}.rb")))
-        .expect("the create path wrote the formula file");
-    (dir, formula)
+        .collect();
+    assert!(left.is_empty(), "scratch checkout left behind: {left:?}");
 }
 
 /// The exact formula bytes `render_formula` produces for a tap-write target —
@@ -2459,7 +2477,8 @@ fn homebrew_tap_direct_writes_when_the_formula_already_exists() {
     );
 
     // The overwritten formula on disk carries the threaded url + verified sha256.
-    let (workdir, formula) = read_created_formula("hbwrite", "1.0.0");
+    let formula = cmd.staged("Formula/hbwrite.rb");
+    assert_scratch_checkout_removed("hbwrite", "1.0.0");
     assert!(formula.contains("bin.install \"hbwrite\""), "{formula}");
     assert!(
         formula.contains(
@@ -2467,7 +2486,6 @@ fn homebrew_tap_direct_writes_when_the_formula_already_exists() {
         ),
         "{formula}"
     );
-    let _ = std::fs::remove_dir_all(&workdir);
 }
 
 #[test]
@@ -2514,8 +2532,7 @@ fn homebrew_tap_direct_write_is_a_noop_when_the_formula_is_unchanged() {
         Some("https://github.com/o/homebrew-r/blob/HEAD/Formula/hbnoop.rb")
     );
 
-    let (workdir, _) = read_created_formula("hbnoop", "1.0.0");
-    let _ = std::fs::remove_dir_all(&workdir);
+    assert_scratch_checkout_removed("hbnoop", "1.0.0");
 }
 
 /// A hand-maintained (unmarked) formula carrying extra stanzas the generator never
@@ -2606,7 +2623,8 @@ fn homebrew_tap_write_surgically_edits_a_hand_maintained_formula() {
     );
     assert_eq!(r.digest.as_deref(), Some(new_sha));
 
-    let (workdir, written) = read_created_formula("hbhand", "1.0.0");
+    let written = cmd.staged("Formula/hbhand.rb");
+    assert_scratch_checkout_removed("hbhand", "1.0.0");
     // url + sha256 are updated to the new values …
     assert!(written.contains(&format!("url \"{new_url}\"")), "{written}");
     assert!(
@@ -2635,7 +2653,6 @@ fn homebrew_tap_write_surgically_edits_a_hand_maintained_formula() {
         !written.contains("# Generated by shipshape"),
         "surgical edit must not add the ownership marker: {written}"
     );
-    let _ = std::fs::remove_dir_all(&workdir);
 }
 
 #[test]
@@ -2673,8 +2690,7 @@ fn homebrew_tap_write_surgical_edit_is_a_noop_at_the_target_version() {
     );
     assert_eq!(r.digest, None);
 
-    let (workdir, _) = read_created_formula("hbhnoop", "1.0.0");
-    let _ = std::fs::remove_dir_all(&workdir);
+    assert_scratch_checkout_removed("hbhnoop", "1.0.0");
 }
 
 #[test]
@@ -2753,7 +2769,8 @@ fn homebrew_marker_is_recognised_only_on_the_first_line() {
     );
     resolve(Adapter::HomebrewTap).publish(&c, &t).unwrap();
 
-    let (workdir, written) = read_created_formula("hbfake", "1.0.0");
+    let written = cmd.staged("Formula/hbfake.rb");
+    assert_scratch_checkout_removed("hbfake", "1.0.0");
     // Surgical path, NOT regenerate: hand stanza preserved, no marker injected.
     assert!(
         written.contains("depends_on \"openssl@3\""),
@@ -2764,7 +2781,6 @@ fn homebrew_marker_is_recognised_only_on_the_first_line() {
         "surgical path must not prepend the marker: {written}"
     );
     assert!(written.contains(&format!("url \"{new_url}\"")), "{written}");
-    let _ = std::fs::remove_dir_all(&workdir);
 }
 
 #[test]
@@ -2798,7 +2814,8 @@ fn homebrew_surgical_edit_preserves_trailing_options_comments_and_crlf() {
     );
     resolve(Adapter::HomebrewTap).publish(&c, &t).unwrap();
 
-    let (workdir, written) = read_created_formula("hbcrlf", "1.0.0");
+    let written = cmd.staged("Formula/hbcrlf.rb");
+    assert_scratch_checkout_removed("hbcrlf", "1.0.0");
     // Value updated, trailing inline comments preserved verbatim …
     assert!(
         written.contains(&format!("url \"{new_url}\" # primary mirror")),
@@ -2815,7 +2832,6 @@ fn homebrew_surgical_edit_preserves_trailing_options_comments_and_crlf() {
     );
     // … and the hand-authored stanza survives.
     assert!(written.contains("depends_on \"openssl@3\""), "{written:?}");
-    let _ = std::fs::remove_dir_all(&workdir);
 }
 
 #[test]
@@ -3026,8 +3042,7 @@ fn homebrew_tap_direct_write_refuses_a_symlink_formula() {
     );
 
     // Clean up the fake checkout the seeded clone created.
-    let (workdir, _) = read_created_formula("hbsym", "1.0.0");
-    let _ = std::fs::remove_dir_all(&workdir);
+    assert_scratch_checkout_removed("hbsym", "1.0.0");
 }
 
 #[test]
@@ -3127,7 +3142,8 @@ fn homebrew_tap_creates_the_initial_formula_when_absent() {
     );
 
     // The generated formula file carries the url, sha256, license, and cargo build.
-    let (workdir, formula) = read_created_formula("hbcreate", "1.2.3");
+    let formula = cmd.staged("Formula/hbcreate.rb");
+    assert_scratch_checkout_removed("hbcreate", "1.2.3");
     assert!(formula.contains("class Hbcreate < Formula"), "{formula}");
     assert!(formula.contains("bin.install \"hbcreate\""), "{formula}");
     assert!(formula.contains("sha256 \""), "{formula}");
@@ -3144,8 +3160,6 @@ fn homebrew_tap_creates_the_initial_formula_when_absent() {
             .any(|c| c.contains("gh pr create") && !c.contains("--draft")),
         "sha256 present should open a ready PR: {calls:?}"
     );
-
-    let _ = std::fs::remove_dir_all(&workdir);
 }
 
 #[test]
@@ -3185,8 +3199,7 @@ fn homebrew_create_records_the_pr_url_as_remote_url() {
     );
     assert_eq!(r.timestamp, 9);
 
-    let (workdir, _) = read_created_formula("hburl", "4.5.6");
-    let _ = std::fs::remove_dir_all(&workdir);
+    assert_scratch_checkout_removed("hburl", "4.5.6");
 }
 
 #[test]
@@ -3216,7 +3229,8 @@ fn homebrew_create_generates_a_sha256_placeholder_when_absent() {
     );
     resolve(Adapter::HomebrewTap).publish(&c, &t).unwrap();
 
-    let (workdir, formula) = read_created_formula("hbnosha", "1.0.0");
+    let formula = cmd.staged("Formula/hbnosha.rb");
+    assert_scratch_checkout_removed("hbnosha", "1.0.0");
     assert!(formula.contains("# TODO: sha256"), "{formula}");
     // No license threaded ⇒ the stanza is omitted, not emitted empty.
     assert!(!formula.contains("license \""), "{formula}");
@@ -3228,8 +3242,6 @@ fn homebrew_create_generates_a_sha256_placeholder_when_absent() {
         "absent sha256 should open a draft PR: {:?}",
         cmd.calls()
     );
-
-    let _ = std::fs::remove_dir_all(&workdir);
 }
 
 #[test]
@@ -3396,9 +3408,9 @@ fn homebrew_create_class_name_handles_a_leading_digit() {
     );
     resolve(Adapter::HomebrewTap).publish(&c, &t).unwrap();
 
-    let (workdir, formula) = read_created_formula("3d-tool", "1.0.0");
+    let formula = cmd.staged("Formula/3d-tool.rb");
+    assert_scratch_checkout_removed("3d-tool", "1.0.0");
     assert!(formula.contains("class X3dTool < Formula"), "{formula}");
-    let _ = std::fs::remove_dir_all(&workdir);
 }
 
 #[test]

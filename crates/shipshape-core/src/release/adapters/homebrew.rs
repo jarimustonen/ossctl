@@ -372,6 +372,7 @@ impl HomebrewAdapter {
 
         // One workdir, computed once, used by both the clone and the write.
         let workdir = Self::fresh_workdir(&t.package, &t.version);
+        let _cleanup = ScratchCheckout(&workdir);
         let workdir_str = workdir.to_string_lossy().to_string();
         let commands = Self::create_commands(tap, &t.package, &t.version, &workdir_str, true);
         // 1. clone the tap.
@@ -492,6 +493,7 @@ impl HomebrewAdapter {
         let homepage_slug = ctx.artifacts.repo_slug.as_deref();
 
         let workdir = Self::fresh_workdir(&t.package, &t.version);
+        let _cleanup = ScratchCheckout(&workdir);
         let workdir_str = workdir.to_string_lossy().to_string();
         let commands = Self::update_commands(tap, &t.package, &t.version, &workdir_str);
         // 1. clone the tap (its default branch).
@@ -633,6 +635,19 @@ enum WriteMode {
     /// Truncate an existing file; **no** `create`, so a vanished file is an error,
     /// not a silent create — the tap-write path replacing an existing formula.
     Overwrite,
+}
+
+/// Removes a publish path's [`HomebrewAdapter::fresh_workdir`] tap clone when the
+/// path returns, on success, refusal and error alike. The clone exists only to
+/// stage one commit; once pushed (or refused) nothing reads it again, and leaving
+/// it would add a full tap checkout to the temp directory on every cut. Removal is
+/// best-effort: a failure leaves a stray directory, never affects what was pushed.
+struct ScratchCheckout<'a>(&'a std::path::Path);
+
+impl Drop for ScratchCheckout<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(self.0);
+    }
 }
 
 impl ReleaseAdapter for HomebrewAdapter {
