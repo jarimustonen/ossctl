@@ -13,9 +13,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 ### Fixed
+<!-- oss-changelog:unreleased-end -->
+
+## [0.12.8] - 2026-11-29
+
+### Changed
+
+- Tests leave temporary directories behind (`test-tempdir-leak`).
+
+### Fixed
 
 - A `homebrew-tap` publish now removes its temporary clone of the tap once the formula is pushed or refused; before, every cut left a full tap checkout behind in the temp directory (`test-tempdir-leak`).
-<!-- oss-changelog:unreleased-end -->
 
 ## [0.12.7] - 2026-11-29
 
