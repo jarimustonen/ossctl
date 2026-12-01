@@ -9,7 +9,6 @@ rust-version = "1.85"
 license = "MIT"
 authors = []
 repository = "https://github.com/jarimustonen/ossctl"
-homepage = "https://github.com/jarimustonen/ossctl"
 description = "Release & readiness coordinator: the AI-first Rust CLI behind the /shipshape-* skill family."
 keywords = ["cli", "ai", "release", "oss", "readiness"]
 categories = ["command-line-utilities", "development-tools"]

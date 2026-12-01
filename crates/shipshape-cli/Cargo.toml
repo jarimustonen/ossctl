@@ -10,7 +10,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-homepage.workspace = true
 description = "Release & readiness coordinator: the AI-first Rust CLI behind the /shipshape-* skill family."
 keywords.workspace = true
 categories.workspace = true
