@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check/write pristine cargo-dist 0.33.0 CI plus Shipshape's local macOS overlay.
+"""Check/write pristine cargo-dist 0.34.0 CI plus Shipshape's local macOS overlay.
 
 Native dist CI drift checking skips allow-dirty = ["ci"]. Regenerate in a
 throwaway copy without that exception; never generate over the live workflow.
@@ -65,14 +65,14 @@ def main():
     operation = parser.add_mutually_exclusive_group(required=True)
     operation.add_argument('--check', action='store_true')
     operation.add_argument('--write', action='store_true')
-    parser.add_argument('--dist', default='dist', help='path to pinned cargo-dist 0.33.0')
+    parser.add_argument('--dist', default='dist', help='path to pinned cargo-dist 0.34.0')
     args = parser.parse_args()
     dist = shutil.which(args.dist)
     if not dist:
         parser.error(f'dist binary not found: {args.dist}')
     version = subprocess.check_output([dist, '--version'], text=True).strip()
-    if version != 'cargo-dist 0.33.0':
-        parser.error(f'expected cargo-dist 0.33.0, got {version}')
+    if version != 'cargo-dist 0.34.0':
+        parser.error(f'expected cargo-dist 0.34.0, got {version}')
     expected = generate(str(Path(dist).resolve()))
     path = ROOT / WORKFLOW
     if args.write:

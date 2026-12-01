@@ -13,7 +13,7 @@ members = ["cargo:."]
 # The preferred dist version to use in CI (Cargo.toml SemVer syntax). Pinned to
 # the version this config was generated against so a regenerated workflow and
 # the local `dist` stay in lockstep.
-cargo-dist-version = "0.33.0"
+cargo-dist-version = "0.34.0"
 # CI backend. Only the repository-local self-hosted macOS installer differs
 # from generated CI; scripts/release_workflow.py verifies that exact overlay.
 ci = "github"

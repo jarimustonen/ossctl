@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Shipshape's own release workflow and the `dist-workspace.toml` that `shipshape dist generate` writes now pin cargo-dist 0.34.0, and the release-cut preflight requires that version.
+
 ### Fixed
 <!-- oss-changelog:unreleased-end -->
 
