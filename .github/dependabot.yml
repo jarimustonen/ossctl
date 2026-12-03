@@ -11,5 +11,10 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    # The dtolnay/rust-toolchain ref is a Rust toolchain version, not an action
+    # release: CI pins it to rust-toolchain.toml and to the MSRV, and a CI check
+    # rejects any other ref. Bump those pins by hand together.
+    ignore:
+      - dependency-name: dtolnay/rust-toolchain
     commit-message:
       prefix: "chore(deps)"
