@@ -242,11 +242,16 @@ fn require_single_manifest_artifact(ctx: &EffectCtx<'_>, run_id: u64) -> Result<
 }
 
 fn scratch_dir(run_id: u64) -> PathBuf {
+    // The clock alone does not make the name unique: macOS reports time in
+    // microseconds, so two repairs of the same run in one process (parallel
+    // tests) could share a directory and read each other's manifest.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     std::env::temp_dir().join(format!(
-        "shipshape-dist-manifest-{run_id}-{}-{nanos}",
+        "shipshape-dist-manifest-{run_id}-{}-{nanos}-{seq}",
         std::process::id()
     ))
 }
