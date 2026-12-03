@@ -4,17 +4,35 @@ updates:
   - package-ecosystem: cargo
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      cargo:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      cargo-major:
+        patterns: ["*"]
+        update-types: [major]
     commit-message:
       prefix: "chore(deps)"
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
-      interval: weekly
+      interval: monthly
+    # cargo-dist generates release.yml and pins its own actions; it changes only
+    # through a cargo-dist upgrade.
+    exclude-paths:
+      - ".github/workflows/release.yml"
     # The dtolnay/rust-toolchain ref is a Rust toolchain version, not an action
     # release: CI pins it to rust-toolchain.toml and to the MSRV, and a CI check
     # rejects any other ref. Bump those pins by hand together.
     ignore:
       - dependency-name: dtolnay/rust-toolchain
+    groups:
+      github-actions:
+        patterns: ["*"]
+        update-types: [minor, patch]
+      github-actions-major:
+        patterns: ["*"]
+        update-types: [major]
     commit-message:
       prefix: "chore(deps)"

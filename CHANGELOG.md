@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `/shipshape-ci` now writes a quieter `.github/dependabot.yml`: every ecosystem updates monthly in grouped pull requests (minor and patch together, majors separately), the `github-actions` entry skips cargo-dist's generated `release.yml` through `exclude-paths`, and a `dtolnay/rust-toolchain@<version>` toolchain pin is ignored rather than bumped.
 - Shipshape's own release workflow and the `dist-workspace.toml` that `shipshape dist generate` writes now pin cargo-dist 0.34.0, and the release-cut preflight requires that version.
 
 ### Fixed
