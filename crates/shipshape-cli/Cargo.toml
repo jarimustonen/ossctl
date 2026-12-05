@@ -31,7 +31,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-shipshape-core = { path = "../shipshape-core", version = "=0.12.8" }
+shipshape-core = { path = "../shipshape-core", version = "=0.12.9" }
 clap = { workspace = true }
 semver = { workspace = true }
 serde = { workspace = true }
