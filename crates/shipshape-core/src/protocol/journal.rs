@@ -72,7 +72,12 @@ use serde::{Deserialize, Serialize};
 /// **v6** (2026-08-23): adds [`Phase::AdvanceBranch`] and
 /// [`EventKind::DefaultBranchAdvanced`]. v5 journals remain complete at `verify ok`;
 /// v6 journals require the release commit to land on the remote default branch.
-pub const JOURNAL_SCHEMA_VERSION: u32 = 6;
+/// **v7** binds a named branch in `RunCreated` so older readers cannot silently
+/// treat an interrupted named-branch cut as a default-branch run.
+pub const JOURNAL_SCHEMA_VERSION: u32 = NAMED_BRANCH_JOURNAL_SCHEMA_VERSION;
+pub(crate) const NAMED_BRANCH_JOURNAL_SCHEMA_VERSION: u32 = 7;
+/// Legacy-compatible event version, used unless a named-branch run is created.
+pub(crate) const DEFAULT_JOURNAL_SCHEMA_VERSION: u32 = 6;
 
 /// The coordinator phases, in barrier order (ADR-0002): the derived
 /// `PartialOrd`/`Ord` follows declaration order, so `Bump < DryRun < Build <
@@ -348,6 +353,10 @@ pub enum EventKind {
         /// sealed plan (`build_with_bump`) from the level + pre-bump version.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bump: Option<BumpInputs>,
+        /// The branch bound into the plan's seal. Requires a v7 reader so older
+        /// binaries cannot resume the run with default-branch semantics.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release_branch: Option<String>,
     },
     /// The engine version bump was applied and committed (`--bump` runs only) — the
     /// idempotency fact that stops a resume from double-bumping. Recorded by the
@@ -438,6 +447,13 @@ pub enum EventKind {
         /// Remote default branch name (for example `main`).
         branch: String,
         /// The release commit now contained by that branch.
+        commit: String,
+    },
+    /// The named origin branch now contains the release commit (v7).
+    ReleaseBranchAdvanced {
+        /// The branch recorded at run creation.
+        branch: String,
+        /// The contained release commit.
         commit: String,
     },
     /// The GitHub Release for the tag was created.
@@ -540,6 +556,9 @@ impl EventKind {
             Self::DefaultBranchAdvanced { branch, commit } => {
                 format!("default_branch_advanced:{branch}:{commit}")
             }
+            Self::ReleaseBranchAdvanced { branch, commit } => {
+                format!("release_branch_advanced:{branch}:{commit}")
+            }
             Self::GithubReleaseCreated { tag, .. } => format!("github_release_created:{tag}"),
             Self::GithubReleaseDelegated { tag, .. } => format!("github_release_delegated:{tag}"),
             Self::RunAbandoned { .. } => "run_abandoned".to_string(),
@@ -627,9 +646,15 @@ pub struct RunState {
     /// Remote default branch selected immutably for this run before mutation.
     #[serde(default)]
     pub selected_default_branch: Option<String>,
+    /// Explicit origin branch recorded at run creation, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_branch: Option<String>,
     /// Remote default branch advanced by this run, with the release commit.
     #[serde(default)]
     pub default_branch: Option<DefaultBranchState>,
+    /// Durable containment evidence for a named origin branch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_branch_advanced: Option<DefaultBranchState>,
     /// The reason recorded by a `run_abandoned` event, if any.
     pub abandon_reason: Option<String>,
     /// Timestamp of the `RunCreated` event.
@@ -640,12 +665,12 @@ pub struct RunState {
 
 impl RunState {
     /// The empty pre-`RunCreated` state the reducer folds events into. Carries
-    /// the current [`JOURNAL_SCHEMA_VERSION`] and [`RunStatus::InProgress`];
+    /// the default-run journal schema and [`RunStatus::InProgress`];
     /// identity fields are filled by the first (`RunCreated`) event.
     #[must_use]
     pub fn empty() -> Self {
         Self {
-            schema_version: JOURNAL_SCHEMA_VERSION,
+            schema_version: DEFAULT_JOURNAL_SCHEMA_VERSION,
             run_id: String::new(),
             plan_id: String::new(),
             version: String::new(),
@@ -667,7 +692,9 @@ impl RunState {
             tags: BTreeMap::new(),
             terminal_phase: None,
             selected_default_branch: None,
+            release_branch: None,
             default_branch: None,
+            release_branch_advanced: None,
             abandon_reason: None,
             created_ts: 0,
             updated_ts: 0,

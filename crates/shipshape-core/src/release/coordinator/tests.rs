@@ -634,6 +634,13 @@ impl Tagger for FakeTagger {
         }
         Ok(())
     }
+    fn branch_tip(&self, branch: &str) -> io::Result<Option<String>> {
+        self.calls.borrow_mut().push(format!("tip:{branch}"));
+        Ok(Some("branch-tip".into()))
+    }
+    fn commit_contains(&self, commit: &str, ancestor: &str) -> io::Result<bool> {
+        Ok(commit == "branch-tip" && ancestor == "sealed-tip")
+    }
     fn create_github_release(&self, tag: &str, _title: &str) -> io::Result<Option<String>> {
         self.calls.borrow_mut().push(format!("release:{tag}"));
         if self.fail_step == Some("release") {
@@ -641,6 +648,18 @@ impl Tagger for FakeTagger {
         }
         Ok(Some(format!("https://github.com/x/y/releases/{tag}")))
     }
+}
+
+#[test]
+fn named_no_bump_retry_can_use_an_adopted_publish_as_containment_evidence() {
+    let state = RunState::empty();
+    let tagger = FakeTagger::new();
+    let before_publish = branch_continuation(&state, "v1.0.0", false);
+    assert!(check_release_branch(&tagger, "maint", "sealed-tip", before_publish).is_err());
+    let after_publish = branch_continuation(&state, "v1.0.0", true);
+    assert!(check_release_branch(&tagger, "maint", "sealed-tip", after_publish).is_ok());
+    assert!(check_release_branch(&tagger, "maint", "unrelated", after_publish).is_err());
+    assert_eq!(tagger.calls(), ["tip:maint", "tip:maint", "tip:maint"]);
 }
 
 /// Records the ordered kinds the coordinator streams, for barrier assertions.
@@ -691,6 +710,7 @@ fn two_target_plan() -> ReleasePlan {
         ],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -1104,6 +1124,7 @@ fn a_failed_package_preflight_stops_at_dry_run_before_publish_or_tag() {
         )],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -1362,6 +1383,7 @@ fn threads_build_assets_into_binary_publish() {
         ],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -1418,6 +1440,7 @@ fn threads_source_tarball_url_into_homebrew_publish() {
         ],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -1511,6 +1534,7 @@ fn no_slug_lookup_without_a_github_distribution_target() {
         ],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -1562,6 +1586,7 @@ fn threads_repo_slug_into_binary_receipt() {
         ],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -1637,6 +1662,7 @@ fn threads_no_assets_when_build_phase_is_resumed() {
         ],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -1936,6 +1962,7 @@ fn two_crates_io_targets_in_one_ecosystem_cut_in_dependency_order() {
         targets: vec![crates_target("shipshape-core"), crates_target("shipshape")],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -2075,6 +2102,7 @@ fn two_targets_do_not_double_publish_a_shared_dependency_under_index_lag() {
         targets: vec![crates_target("shipshape-core"), crates_target("shipshape")],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -2171,6 +2199,7 @@ fn dependent_packaging_interleaves_into_publish_not_build_all() {
         targets: vec![crates_target("shipshape-core"), crates_target("shipshape")],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -2262,6 +2291,7 @@ fn resume_after_core_publish_completes_the_dependent_without_republishing_core()
         targets: vec![crates_target("shipshape-core"), crates_target("shipshape")],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -2394,6 +2424,7 @@ fn refuses_a_target_with_no_resolved_package() {
         }],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -2425,6 +2456,7 @@ fn homebrew_core_plan() -> ReleasePlan {
         )],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -2653,6 +2685,7 @@ fn ci_delegated_target_is_skipped_journaled_not_failed() {
         ],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -2745,6 +2778,7 @@ fn ci_delegated_homebrew_skips_dist_write_but_verifies_unmarked_formula() {
         }],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: Some("owner/homebrew-tool".into()),
         license: None,
         description: Some("Test release tool".into()),
@@ -2870,6 +2904,7 @@ fn shipshape_like_contract_cuts_end_to_end_across_target_classes() {
         ],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: Some("jarimustonen/homebrew-shipshape".into()),
         license: Some("MIT".into()),
         description: Some("Test release tool".into()),
@@ -3006,6 +3041,7 @@ fn delegated_plan() -> ReleasePlan {
         ],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -3028,6 +3064,7 @@ fn publish_none_plan() -> ReleasePlan {
         targets: vec![],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("A private service that publishes nothing".into()),
@@ -3665,6 +3702,7 @@ fn rust_crate_plan(packages: &[&str]) -> ReleasePlan {
             .collect(),
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -4125,6 +4163,7 @@ fn bump_plan() -> ReleasePlan {
             changelog: None,
             bump_hook: None,
         }),
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),
@@ -4393,6 +4432,7 @@ fn ci_publish_plan() -> ReleasePlan {
         )],
         phases: PlanPhase::SEQUENCE.to_vec(),
         bump: None,
+        release_branch: None,
         homebrew_tap: None,
         license: None,
         description: Some("Test release tool".into()),

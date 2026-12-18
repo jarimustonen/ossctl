@@ -136,7 +136,6 @@ use std::collections::HashSet;
 use crate::ports::{CommandRunner, Tagger};
 use crate::protocol::journal::{
     EventKind, JournalEvent, Phase, PhaseOutcome, PublishReceipt as JournalReceipt, RunState,
-    JOURNAL_SCHEMA_VERSION,
 };
 use crate::protocol::plan::ReleasePlan;
 use crate::protocol::reconcile::DelegatedRunStatus;
@@ -372,6 +371,11 @@ pub fn execute(
     // `execute` is public and used by resume as well as fresh cuts, so repeat the
     // no-effects plan validation even when a caller did not run the CLI preflight.
     validate_plan(plan)?;
+    if journal.state().release_branch != plan.release_branch {
+        return Err(CutError::Plan(
+            "journal and sealed plan disagree on the named release branch".into(),
+        ));
+    }
     let targets = resolve_target_plans(plan)?;
 
     // Resolve the GitHub `origin` slug from the REAL repo root, BEFORE re-rooting to
@@ -419,6 +423,21 @@ pub fn execute(
         .bump
         .as_ref()
         .map_or_else(|| plan.head_sha.clone(), |b| b.commit.clone());
+
+    if plan.release_branch.is_some() && plan.bump.is_some() {
+        let contains = tagger
+            .commit_contains(&tag_commit, &plan.head_sha)
+            .map_err(|error| {
+                CutError::Plan(format!(
+                    "cannot prove the bump commit descends from the sealed branch tip: {error}"
+                ))
+            })?;
+        if !contains || tag_commit == plan.head_sha {
+            return Err(CutError::Plan(
+                "the bump commit must descend from the sealed branch tip".into(),
+            ));
+        }
+    }
 
     // The source-tarball URL + homebrew formula inputs depend only on the plan + the
     // already-resolved slug, never on any build output, so the dry-run/build phases
@@ -473,7 +492,14 @@ pub fn execute(
     // publish phase is the only one that sees the build-complete artifacts. It
     // publishes the engine-owned targets, journals CI-delegated targets as skipped,
     // and defers post-tag targets (homebrew) to the dist phase below.
-    publish_phase(journal, sink, &ctx.with_artifacts(&artifacts), &targets)?;
+    publish_phase(
+        journal,
+        sink,
+        &ctx.with_artifacts(&artifacts),
+        &targets,
+        plan,
+        tagger,
+    )?;
     // tag-once: coordinator-only, only after every publish succeeded. When the plan
     // carries a target whose tag-triggered CI OWNS the GitHub Release (cargo-dist),
     // the coordinator creates + pushes the tag but does NOT create the Release itself
@@ -500,7 +526,7 @@ pub fn execute(
         .phases
         .contains(&crate::protocol::plan::PlanPhase::AdvanceBranch)
     {
-        advance_branch_phase(journal, sink, tagger, &tag_commit)
+        advance_branch_phase(journal, sink, tagger, &tag_commit, plan)
     } else {
         // Legacy sealed plans retain their approved execution semantics.
         Ok(())
@@ -571,7 +597,83 @@ fn dist_then_verify(
     }
 }
 
-/// Fast-forward the remote default branch to the release commit only after every
+/// Evidence that allows a named run to continue from a changed remote tip, but
+/// only if that tip already contains the release commit.
+#[derive(Clone, Copy)]
+pub enum BranchContinuation<'a> {
+    /// A journalled bump commit (including an externally authorized, held tag).
+    AppliedBump(&'a str),
+    /// An existing publish of the sealed tree, even if the tag is not yet pushed.
+    PublishedTree,
+    /// The local tag may already be on origin, even without a push receipt.
+    ObserveTag(&'a str),
+}
+
+/// Determine what evidence a named run has to continue after branch drift.
+#[must_use]
+pub fn branch_continuation<'a>(
+    state: &'a RunState,
+    tag: &'a str,
+    observed_publish: bool,
+) -> Option<BranchContinuation<'a>> {
+    if let Some(bump) = &state.bump {
+        Some(BranchContinuation::AppliedBump(&bump.commit))
+    } else if observed_publish || !state.published.is_empty() {
+        Some(BranchContinuation::PublishedTree)
+    } else if tag_step_done(state, tag, |s| s.created_local) {
+        Some(BranchContinuation::ObserveTag(tag))
+    } else {
+        None
+    }
+}
+
+/// Require the named origin branch at the sealed tip or, with evidence of a
+/// started release, already containing its commit. Does not fetch or write.
+///
+/// # Errors
+/// A missing branch, a conflicting tip, or an unsuccessful remote observation.
+pub fn check_release_branch(
+    tagger: &dyn Tagger,
+    branch: &str,
+    base: &str,
+    continuation: Option<BranchContinuation<'_>>,
+) -> std::io::Result<()> {
+    let tip = tagger.branch_tip(branch)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("origin/{branch} does not exist"),
+        )
+    })?;
+    if tip == base {
+        return Ok(());
+    }
+    let recovery = match continuation {
+        Some(BranchContinuation::AppliedBump(commit)) => Some(commit),
+        Some(BranchContinuation::PublishedTree) => Some(base),
+        Some(BranchContinuation::ObserveTag(tag))
+            if tagger.remote_tag_commit(tag)?.as_deref() == Some(base) =>
+        {
+            Some(base)
+        }
+        _ => None,
+    };
+    if let Some(commit) = recovery {
+        if tip == commit || tagger.commit_contains(&tip, commit).map_err(|error| {
+            std::io::Error::other(format!("cannot check whether origin/{branch} at {tip} contains {commit}: {error}; fetch the named branch and retry"))
+        })? {
+            return Ok(());
+        }
+    }
+    let detail = recovery.map_or_else(String::new, |commit| format!(
+        " and does not contain release commit {commit}; reconcile that commit into origin/{branch} before resuming"
+    ));
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!("origin/{branch} is at {tip}, not the sealed commit {base}{detail}"),
+    ))
+}
+
+/// Fast-forward the selected origin branch to the release commit only after every
 /// declared destination has been observed. The journal fact makes retries and
 /// resume idempotent; the [`Tagger`] implementation must reject divergence and
 /// must never force-push.
@@ -580,13 +682,16 @@ fn advance_branch_phase(
     sink: &mut dyn ProgressSink,
     tagger: &dyn Tagger,
     tag_commit: &str,
+    plan: &ReleasePlan,
 ) -> Result<(), CutError> {
     let phase = Phase::AdvanceBranch;
     if phase_completed_ok(journal.state(), phase) {
         return Ok(());
     }
     record(journal, sink, EventKind::PhaseEntered { phase })?;
-    let branch = if let Some(branch) = journal.state().selected_default_branch.clone() {
+    let branch = if let Some(branch) = &plan.release_branch {
+        branch.clone()
+    } else if let Some(branch) = journal.state().selected_default_branch.clone() {
         branch
     } else {
         let branch = match tagger.default_branch() {
@@ -610,8 +715,29 @@ fn advance_branch_phase(
         )?;
         branch
     };
-    match journal.state().default_branch.as_ref() {
-        Some(evidence) if evidence.branch == branch && evidence.commit == tag_commit => {}
+    let named = plan.release_branch.is_some();
+    let evidence = if named {
+        &journal.state().release_branch_advanced
+    } else {
+        &journal.state().default_branch
+    };
+    match evidence.as_ref() {
+        Some(evidence) if evidence.branch == branch && evidence.commit == tag_commit => {
+            // A crash after the fact but before the phase completion still
+            // requires live containment for an explicitly selected branch.
+            if named {
+                if let Err(error) = tagger.advance_named_branch(&branch, &plan.head_sha, tag_commit)
+                {
+                    return fail_phase(
+                        journal,
+                        sink,
+                        phase,
+                        None,
+                        format!("recheck origin/{branch}: {error}"),
+                    );
+                }
+            }
+        }
         Some(evidence) => {
             return fail_phase(
                 journal,
@@ -625,7 +751,12 @@ fn advance_branch_phase(
             );
         }
         None => {
-            if let Err(error) = tagger.advance_branch(&branch, tag_commit) {
+            let advanced = if named {
+                tagger.advance_named_branch(&branch, &plan.head_sha, tag_commit)
+            } else {
+                tagger.advance_branch(&branch, tag_commit)
+            };
+            if let Err(error) = advanced {
                 return fail_phase(
                     journal,
                     sink,
@@ -634,14 +765,13 @@ fn advance_branch_phase(
                     format!("advance origin/{branch} to {tag_commit}: {error}"),
                 );
             }
-            record(
-                journal,
-                sink,
-                EventKind::DefaultBranchAdvanced {
-                    branch,
-                    commit: tag_commit.to_string(),
-                },
-            )?;
+            let commit = tag_commit.to_string();
+            let event = if named {
+                EventKind::ReleaseBranchAdvanced { branch, commit }
+            } else {
+                EventKind::DefaultBranchAdvanced { branch, commit }
+            };
+            record(journal, sink, event)?;
         }
     }
     record(
@@ -1127,12 +1257,21 @@ fn publish_phase(
     sink: &mut dyn ProgressSink,
     ctx: &EffectCtx<'_>,
     targets: &[TargetPlan],
+    plan: &ReleasePlan,
+    tagger: &dyn Tagger,
 ) -> Result<(), CutError> {
     let phase = Phase::Publish;
     if phase_completed_ok(journal.state(), phase) {
         return Ok(());
     }
     record(journal, sink, EventKind::PhaseEntered { phase })?;
+    if let Some(branch) = &plan.release_branch {
+        let tag = format!("v{}", plan.version);
+        let continuation = branch_continuation(journal.state(), &tag, false);
+        if let Err(error) = check_release_branch(tagger, branch, &plan.head_sha, continuation) {
+            return fail_phase(journal, sink, phase, None, error.to_string());
+        }
+    }
     for tp in targets {
         // An already-published target (from a prior attempt) is never re-published.
         if journal.state().published.contains_key(&tp.id) {
@@ -1311,7 +1450,18 @@ fn tag_phase(
         )?;
     }
     if !tag_step_done(journal.state(), &tag, |s| s.pushed_remote) {
-        if let Err(e) = tagger.push_tag(&tag) {
+        if let Some(branch) = &plan.release_branch {
+            let continuation = branch_continuation(journal.state(), &tag, false);
+            if let Err(error) = check_release_branch(tagger, branch, &plan.head_sha, continuation) {
+                return fail_phase(journal, sink, phase, None, error.to_string());
+            }
+        }
+        let pushed = if plan.release_branch.is_some() {
+            tagger.push_named_release_tag(&tag)
+        } else {
+            tagger.push_tag(&tag)
+        };
+        if let Err(e) = pushed {
             return fail_phase(journal, sink, phase, None, format!("push tag: {e}"));
         }
         record(
@@ -2499,7 +2649,7 @@ fn record(
     let kind_for_sink = kind.clone();
     let state = journal.append(kind).map_err(CutError::Journal)?;
     let event = JournalEvent {
-        schema_version: JOURNAL_SCHEMA_VERSION,
+        schema_version: state.schema_version,
         seq: state.applied_seq,
         ts: state.updated_ts,
         idempotency_key,

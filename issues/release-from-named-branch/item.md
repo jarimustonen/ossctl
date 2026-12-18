@@ -3,7 +3,7 @@ created: 2026-12-18
 updated: 2026-12-18
 type: feature
 reporter: conductor
-status: open
+status: testing
 preparation: ready
 priority: normal
 ---

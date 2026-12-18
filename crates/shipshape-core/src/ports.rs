@@ -276,6 +276,11 @@ pub trait Tagger {
     /// already-present identical remote tag is success; `Err` on a real push
     /// failure (network, auth, a conflicting remote ref).
     fn push_tag(&self, tag: &str) -> io::Result<()>;
+    /// Push exactly the release tag for a named-branch cut, without following
+    /// other annotated tags reachable from it.
+    fn push_named_release_tag(&self, tag: &str) -> io::Result<()> {
+        self.push_tag(tag)
+    }
     /// Resolve the branch currently advertised as the remote's default. The
     /// coordinator journals this selection before mutation so resume never selects
     /// a second branch after a crash.
@@ -285,6 +290,35 @@ pub trait Tagger {
     /// that already contains `commit` as success, and must never force-push or
     /// overwrite a divergent branch.
     fn advance_branch(&self, branch: &str, commit: &str) -> io::Result<()>;
+    /// Observe the exact named origin branch without fetching or writing refs.
+    fn branch_tip(&self, _branch: &str) -> io::Result<Option<String>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "named branch observation is unavailable",
+        ))
+    }
+    /// Observe the exact named origin tag's commit (peeling annotated tags).
+    fn remote_tag_commit(&self, _tag: &str) -> io::Result<Option<String>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "remote tag observation is unavailable",
+        ))
+    }
+    /// Read-only ancestry check for locally available commits.
+    fn commit_contains(&self, _commit: &str, _ancestor: &str) -> io::Result<bool> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "commit ancestry observation is unavailable",
+        ))
+    }
+    /// Advance only an existing named branch at `base`, or succeed if it already
+    /// contains `commit`. Reject a changed tip; never write a non-fast-forward.
+    fn advance_named_branch(&self, _branch: &str, _base: &str, _commit: &str) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "named branch advancement is unavailable",
+        ))
+    }
     /// Create the GitHub Release for `tag` (titled `title`), returning its URL
     /// when the host reports one. Idempotent-friendly: an already-existing Release
     /// is success (returning its URL); `Err` on a real creation failure.

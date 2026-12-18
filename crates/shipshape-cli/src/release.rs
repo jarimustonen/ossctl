@@ -13,12 +13,11 @@ use clap::Args;
 
 use shipshape_core::contract::schema::{Contract, Status};
 use shipshape_core::contract::{self, LoadError, Normalized};
-use shipshape_core::ports::{CommandRunner, GitRepo, JournalStore};
-use shipshape_core::protocol::journal::{
-    EventKind, JournalEvent, RunState, RunStatus, JOURNAL_SCHEMA_VERSION,
-};
+use shipshape_core::ports::{CommandRunner, GitRepo, JournalStore, Tagger};
+use shipshape_core::protocol::journal::{BumpInputs, EventKind, JournalEvent, RunState, RunStatus};
 use shipshape_core::protocol::plan::ReleasePlan;
-use shipshape_core::protocol::reconcile::ReconcileReport;
+use shipshape_core::protocol::reconcile::{BranchReconcile, ReconcileReport};
+use shipshape_core::protocol::release::VerifyOutcome;
 use shipshape_core::release::adapters::{verification_artifacts, EffectCtx, EMPTY_ARTIFACTS};
 use shipshape_core::release::coordinator::{
     self, CutError, ProgressSink, VerifyRepairNotice, VerifyWaitProgress,
@@ -62,6 +61,11 @@ pub struct PlanArgs {
     /// the default path that publishes the version already in the manifest.
     #[arg(long, value_name = "LEVEL")]
     pub bump: Option<String>,
+    /// Seal an explicit origin branch (short name, e.g. maintenance/0.29).
+    /// Check out its current tip as HEAD before planning. Cut and resume use only
+    /// this branch. Omit to use origin's default branch at advancement time.
+    #[arg(long, value_name = "BRANCH")]
+    pub branch: Option<String>,
     /// Permit planning shipshape itself with a binary built from a different commit.
     /// This is an explicit escape hatch for a deliberate shipshape self-cut.
     #[arg(long)]
@@ -79,8 +83,8 @@ pub struct PlanArgs {
 pub struct CutArgs {
     /// The sealed plan id to execute (from `release plan`). The cut refuses if the
     /// current repository no longer hashes to it. After destination verification it
-    /// fast-forwards the remote default branch to the release commit; divergence or
-    /// push-permission failure leaves the run resumable and never force-pushes.
+    /// fast-forwards the sealed --branch, or origin's default branch if omitted.
+    /// A conflicting branch tip or push refusal never overwrites remote history.
     #[arg(long, value_name = "PLAN_ID")]
     pub plan: String,
     /// Repository root to cut the release in (default: current directory).
@@ -344,6 +348,7 @@ pub fn plan(args: &PlanArgs, format: OutputFormat) -> Result<(), CliError> {
         &head_sha,
         args.bump.as_deref(),
     )?;
+    let plan = plan_branch(plan, &normalized.contract, &root, args.branch.as_deref())?;
     let paths = JournalPaths::from_git(&git, None).map_err(|e| {
         CliError::system(
             "plan_store_unavailable",
@@ -511,8 +516,9 @@ pub fn verify(args: &RunIdArgs, format: OutputFormat) -> Result<(), CliError> {
         repo_root: &root,
         artifacts: &artifacts,
     };
-    let report =
+    let mut report =
         shipshape_core::release::reconcile::reconcile_with_plan(&state, plan.as_ref(), &ctx);
+    report.release_branch = observe_release_branch(&RealTagger::new(&root), &state);
     let warnings = reconcile_warnings(&state, &report);
 
     match format {
@@ -520,6 +526,57 @@ pub fn verify(args: &RunIdArgs, format: OutputFormat) -> Result<(), CliError> {
         OutputFormat::Text => render_reconcile_text(&report, &warnings)?,
     }
     Ok(())
+}
+
+fn observe_release_branch(tagger: &dyn Tagger, state: &RunState) -> Option<BranchReconcile> {
+    let branch = state.release_branch.as_ref()?;
+    let release_commit = match &state.bump_inputs {
+        Some(_) => state.bump.as_ref().map(|b| b.commit.clone()),
+        None => state.head_sha.clone(),
+    };
+    let mut report = BranchReconcile {
+        branch: branch.clone(),
+        release_commit,
+        remote_tip: None,
+        outcome: VerifyOutcome::Unknown,
+        detail: None,
+    };
+    let (outcome, detail) = match tagger.branch_tip(branch) {
+        Ok(None) => (
+            VerifyOutcome::Missing,
+            Some("origin branch does not exist".into()),
+        ),
+        Err(error) => (VerifyOutcome::Unknown, Some(error.to_string())),
+        Ok(Some(tip)) => {
+            let result = match report.release_commit.as_deref() {
+                None => (
+                    VerifyOutcome::Missing,
+                    Some("the bump commit has not been recorded".into()),
+                ),
+                Some(commit) if commit == tip => (VerifyOutcome::Matches, None),
+                Some(_) if state.head_sha.as_deref() == Some(&tip) => (
+                    VerifyOutcome::Missing,
+                    Some("the branch is still at the pre-release commit".into()),
+                ),
+                Some(commit) => match tagger.commit_contains(&tip, commit) {
+                    Ok(true) => (VerifyOutcome::Matches, None),
+                    Ok(false) => (
+                        VerifyOutcome::Conflicts,
+                        Some("the branch does not contain the release commit".into()),
+                    ),
+                    Err(error) => (
+                        VerifyOutcome::Unknown,
+                        Some(format!("cannot check ancestry locally: {error}")),
+                    ),
+                },
+            };
+            report.remote_tip = Some(tip);
+            result
+        }
+    };
+    report.outcome = outcome;
+    report.detail = detail;
+    Some(report)
 }
 
 /// Map a journal-read `io::Error` to the right exit class: a malformed `run_id`
@@ -589,6 +646,16 @@ fn render_reconcile_text(report: &ReconcileReport, warnings: &[String]) -> Resul
         report.run_status.as_str(),
         report.journal_seq
     )?;
+    if let Some(branch) = &report.release_branch {
+        crate::output::stdoutln!(
+            "branch:     origin/{} ({})",
+            branch.branch,
+            branch.outcome.as_str()
+        )?;
+        if let Some(detail) = &branch.detail {
+            crate::output::stdoutln!("            {detail}")?;
+        }
+    }
     let s = &report.summary;
     crate::output::stdoutln!(
         "reconciled: {} ({} matches, {} conflicts, {} missing, {} unknown; {} delegated pending, {} delegated failed)",
@@ -1580,16 +1647,7 @@ pub fn resume(args: &ResumeArgs, format: OutputFormat) -> Result<(), CliError> {
         RunStatus::InProgress => {}
     }
 
-    // Newer plans are durable: execution uses the sealed checkout, so a code fix
-    // after a failed cut must not invalidate the already-approved plan.
-    let plan = match shipshape_core::release::plan_store::PlanStore::new(journal.paths().clone())
-        .load(&journal.state().plan_id)
-        .map_err(plan_store_error)?
-    {
-        Some(plan) => plan,
-        None => derive_resume_plan(&root, &git, journal.state(), &args.run_id)?,
-    };
-
+    let plan = load_resume_plan(&root, &git, &journal)?;
     let verification_artifacts = verification_artifacts(&plan);
     let ctx = EffectCtx {
         runner: &runner,
@@ -1610,6 +1668,8 @@ pub fn resume(args: &ResumeArgs, format: OutputFormat) -> Result<(), CliError> {
     if reconcile.is_blocked() {
         return Err(resume_conflict_error(&args.run_id, &reconcile));
     }
+
+    recheck_resume_branch(&tagger, journal.state(), &plan, &reconcile)?;
 
     // Project remote adoptions before the mutation-free dependency preflight.
     preflight_reconciled_resume(&plan, journal.state(), &reconcile, &runner, &root)?;
@@ -1636,6 +1696,52 @@ pub fn resume(args: &ResumeArgs, format: OutputFormat) -> Result<(), CliError> {
         }
         Err(e) => Err(cut_error_to_cli(&args.run_id, e)),
     }
+}
+
+/// Newer runs execute a durable plan against its sealed checkout. A named run
+/// cannot use the legacy fallback, which cannot authenticate the selected ref.
+fn load_resume_plan(
+    root: &std::path::Path,
+    git: &RealGitRepo,
+    journal: &Journal<'_>,
+) -> Result<ReleasePlan, CliError> {
+    let state = journal.state();
+    let store = shipshape_core::release::plan_store::PlanStore::new(journal.paths().clone());
+    let Some(plan) = store.load(&state.plan_id).map_err(plan_store_error)? else {
+        if state.release_branch.is_some() {
+            return Err(CliError::user(
+                "plan_not_found", format!("named-branch run {} needs its sealed plan {}; restore it from the original plan store before resuming", state.run_id, state.plan_id),
+            ));
+        }
+        return derive_resume_plan(root, git, state, &state.run_id);
+    };
+    if state.release_branch != plan.release_branch
+        || (plan.release_branch.is_some() && state.head_sha.as_deref() != Some(&plan.head_sha))
+    {
+        return Err(CliError::system(
+            "plan_store_corrupt",
+            "journal and sealed plan disagree on the named branch or its sealed tip",
+        ));
+    }
+    Ok(plan)
+}
+
+fn recheck_resume_branch(
+    tagger: &dyn Tagger,
+    state: &RunState,
+    plan: &ReleasePlan,
+    reconcile: &shipshape_core::release::resume::ResumeReconcile,
+) -> Result<(), CliError> {
+    if let Some(branch) = &plan.release_branch {
+        let tag = format!("v{}", plan.version);
+        let observed_publish = reconcile
+            .decisions
+            .iter()
+            .any(|d| d.adopted_receipt.is_some());
+        let continuation = coordinator::branch_continuation(state, &tag, observed_publish);
+        check_named_branch(tagger, branch, &plan.head_sha, continuation)?;
+    }
+    Ok(())
 }
 
 /// Re-derive the run's approved plan from the *current* repo + the journal's sealed
@@ -1756,7 +1862,7 @@ fn journal_adoptions(
             )
         })?;
         sink.event(&JournalEvent {
-            schema_version: JOURNAL_SCHEMA_VERSION,
+            schema_version: state.schema_version,
             seq: state.applied_seq,
             ts: state.updated_ts,
             idempotency_key,
@@ -1955,6 +2061,11 @@ pub fn cut(args: &CutArgs, format: OutputFormat) -> Result<(), CliError> {
         &head_sha,
         stored_bump.or(args.bump.as_deref()),
     )?;
+    let current = if let Some(branch) = stored.as_ref().and_then(|p| p.release_branch.as_deref()) {
+        shipshape_core::release::plan::with_release_branch(current, &normalized.contract, branch)
+    } else {
+        current
+    };
     if current.plan_id != args.plan {
         return Err(plan_stale_error(&args.plan, &current, stored.as_ref()));
     }
@@ -2007,6 +2118,9 @@ pub fn cut(args: &CutArgs, format: OutputFormat) -> Result<(), CliError> {
     let idgen = RealIdGen;
     let registry = RealRegistryQuery;
     let tagger = RealTagger::new(&root);
+    if let Some(branch) = &current.release_branch {
+        check_named_branch(&tagger, branch, &current.head_sha, None)?;
+    }
 
     // Create the run under the single-active-cut lock (RunCreated is journalled).
     // Derive the per-target journal ids through the same shared helper the
@@ -2148,7 +2262,17 @@ fn create_run_journal_locked<'a>(
     target_ids: Vec<String>,
     lock: Box<dyn shipshape_core::ports::JournalLock>,
 ) -> Result<Journal<'a>, CliError> {
-    match &current.bump {
+    let bump = current.bump.as_ref().map(|bump| BumpInputs {
+        level: bump.level.as_str().to_string(),
+        from_version: bump.from_version.clone(),
+    });
+    if current.release_branch.is_some() {
+        return Journal::create_named_branch_locked(
+            store, clock, idgen, paths, current, target_ids, bump, lock,
+        )
+        .map_err(create_journal_error);
+    }
+    match bump {
         Some(bump) => Journal::create_bump_locked(
             store,
             clock,
@@ -2158,10 +2282,7 @@ fn create_run_journal_locked<'a>(
             current.version.clone(),
             target_ids,
             current.head_sha.clone(),
-            shipshape_core::protocol::journal::BumpInputs {
-                level: bump.level.as_str().to_string(),
-                from_version: bump.from_version.clone(),
-            },
+            bump,
             lock,
         ),
         None => Journal::create_locked(
@@ -2176,6 +2297,41 @@ fn create_run_journal_locked<'a>(
         ),
     }
     .map_err(create_journal_error)
+}
+
+fn plan_branch(
+    plan: ReleasePlan,
+    contract: &Contract,
+    root: &std::path::Path,
+    branch: Option<&str>,
+) -> Result<ReleasePlan, CliError> {
+    let Some(branch) = branch else {
+        return Ok(plan);
+    };
+    check_named_branch(&RealTagger::new(root), branch, &plan.head_sha, None)?;
+    Ok(shipshape_core::release::plan::with_release_branch(
+        plan, contract, branch,
+    ))
+}
+
+fn check_named_branch(
+    tagger: &dyn Tagger,
+    branch: &str,
+    head: &str,
+    continuation: Option<coordinator::BranchContinuation<'_>>,
+) -> Result<(), CliError> {
+    coordinator::check_release_branch(tagger, branch, head, continuation).map_err(|error| {
+        let message = format!("cannot use release branch {branch:?}: {error}");
+        match error.kind() {
+            std::io::ErrorKind::NotFound => {
+                CliError::user("release_branch_not_found", message).with_invalid_value(branch)
+            }
+            std::io::ErrorKind::InvalidInput => {
+                CliError::user("invalid_release_branch", message).with_invalid_value(branch)
+            }
+            _ => CliError::system("release_branch_unavailable", message),
+        }
+    })
 }
 
 /// The §10 `plan_stale` refusal: the current repo no longer hashes to the
@@ -2661,7 +2817,7 @@ fn render_verify_repair(repair: &VerifyRepairNotice) -> String {
 fn stream_run_created(sink: &mut dyn ProgressSink, journal: &Journal<'_>, plan: &ReleasePlan) {
     let state = journal.state();
     let event = JournalEvent {
-        schema_version: JOURNAL_SCHEMA_VERSION,
+        schema_version: state.schema_version,
         seq: 1,
         ts: state.created_ts,
         idempotency_key: "run_created".to_string(),
@@ -2672,6 +2828,7 @@ fn stream_run_created(sink: &mut dyn ProgressSink, journal: &Journal<'_>, plan: 
             targets: state.targets.clone(),
             head_sha: state.head_sha.clone(),
             bump: state.bump_inputs.clone(),
+            release_branch: state.release_branch.clone(),
         },
     };
     sink.event(&event);
@@ -2720,6 +2877,9 @@ fn render_event_line(event: &JournalEvent) -> String {
         EventKind::DefaultBranchAdvanced { branch, commit } => {
             format!("  default branch advanced: {branch} -> {commit}")
         }
+        EventKind::ReleaseBranchAdvanced { branch, commit } => {
+            format!("  release branch advanced: {branch} -> {commit}")
+        }
         EventKind::GithubReleaseCreated { tag, url } => match url {
             Some(u) => format!("  release: {tag} ({u})"),
             None => format!("  release: {tag}"),
@@ -2741,7 +2901,11 @@ fn render_cut_success(
     crate::output::stdoutln!("release complete — run {run_id}")?;
     crate::output::stdoutln!("version: {}", plan.version)?;
     crate::output::stdoutln!("tag:     v{}", plan.version)?;
-    if let Some(branch) = &state.default_branch {
+    if let Some(branch) = state
+        .release_branch_advanced
+        .as_ref()
+        .or(state.default_branch.as_ref())
+    {
         crate::output::stdoutln!(
             "branch:  origin/{} contained {} at completion",
             branch.branch,
@@ -2988,6 +3152,9 @@ fn render_plan_text(plan: &ReleasePlan, warnings: &[String]) -> Result<(), CliEr
     crate::output::stdoutln!("plan_id:    {}", plan.plan_id)?;
     crate::output::stdoutln!("head:       {}", plan.head_sha)?;
     crate::output::stdoutln!("version:    {}", plan.version)?;
+    if let Some(branch) = &plan.release_branch {
+        crate::output::stdoutln!("branch:     origin/{branch}")?;
+    }
     if let Some(bump) = &plan.bump {
         crate::output::stdoutln!(
             "bump:       {} ({} → {})",
@@ -3351,6 +3518,8 @@ mod tests {
         }
     }
 
+    use shipshape_core::protocol::journal::JOURNAL_SCHEMA_VERSION;
+
     fn run_created(seq: u64) -> JournalEvent {
         let kind = EventKind::RunCreated {
             run_id: "RUN01".to_string(),
@@ -3359,6 +3528,7 @@ mod tests {
             targets: vec!["cargo".to_string()],
             head_sha: None,
             bump: None,
+            release_branch: None,
         };
         JournalEvent {
             schema_version: JOURNAL_SCHEMA_VERSION,

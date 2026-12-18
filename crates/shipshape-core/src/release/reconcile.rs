@@ -134,6 +134,7 @@ pub fn reconcile_with_plan(
         journal_seq: state.applied_seq,
         targets,
         summary,
+        release_branch: None,
     }
 }
 

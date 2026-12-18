@@ -479,6 +479,7 @@ mod tests {
             }],
             phases: PlanPhase::sequence().to_vec(),
             bump: None,
+            release_branch: None,
             homebrew_tap: None,
             license: None,
             description: None,

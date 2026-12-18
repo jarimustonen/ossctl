@@ -159,6 +159,7 @@ fn build_inner(
         version,
         &phases,
         bump.as_ref(),
+        None,
     );
     ReleasePlan {
         plan_id,
@@ -168,6 +169,7 @@ fn build_inner(
         targets,
         phases,
         bump,
+        release_branch: None,
         // Carried from the (already-hashed) contract so the coordinator can hand
         // the Homebrew adapter its tap + license without re-reading the contract.
         // The first distribution that declares a tap — identical to the old
@@ -188,6 +190,19 @@ fn build_inner(
             .flat_map(|d| d.platforms.iter().cloned())
             .collect(),
     }
+}
+
+/// Bind an already-derived plan to a named origin branch and reseal it.
+/// The CLI validates the name and that the live branch tip is `head_sha`.
+#[must_use]
+pub fn with_release_branch(
+    mut plan: ReleasePlan,
+    contract: &Contract,
+    branch: &str,
+) -> ReleasePlan {
+    plan.release_branch = Some(branch.to_owned());
+    plan.plan_id = seal_id_from_bytes(&seal_plan_bytes(contract, &plan));
+    plan
 }
 
 /// Compute the content-addressed `plan_id` of a **`--bump`-less** plan for
@@ -219,6 +234,7 @@ pub fn compute_plan_id(
         head_sha,
         version,
         &PlanPhase::SEQUENCE,
+        None,
         None,
     )
 }
@@ -263,6 +279,7 @@ pub fn verify(
         &approved.version,
         &approved.phases,
         approved.bump.as_ref(),
+        approved.release_branch.as_deref(),
     );
     if current_id == approved.plan_id {
         return Ok(());
@@ -1258,6 +1275,9 @@ const SEAL_DOMAIN: &str = "ossctl.release-plan";
 // non-published members. Older plan documents remain readable for resume; fresh plans
 // cannot collide with approvals whose bump edit set omitted those manifests.
 const SEAL_VERSION: u32 = 11;
+/// Named branches have a distinct approval interpretation. Keep v11 bytes for
+/// every plan that still uses the default-branch policy.
+pub(crate) const NAMED_BRANCH_SEAL_VERSION: u32 = 12;
 
 /// The canonical hashed pre-image (see the module docs for the exact contents).
 /// A dedicated struct rather than an ad-hoc byte concatenation so the field set
@@ -1285,6 +1305,8 @@ struct SealInput<'a> {
     /// already-hashed `phases` field independently binds.
     #[serde(skip_serializing_if = "Option::is_none")]
     bump: Option<&'a BumpPlan>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    release_branch: Option<&'a str>,
 }
 
 /// Serialize the pre-image to canonical JSON and return its SHA-256 hex digest.
@@ -1295,10 +1317,30 @@ fn seal(
     version: &str,
     phases: &[PlanPhase],
     bump: Option<&BumpPlan>,
+    release_branch: Option<&str>,
 ) -> String {
-    sha256::hex(&seal_bytes(
-        contract, targets, head_sha, version, phases, bump,
+    sha256::hex(&seal_bytes_inner(
+        contract,
+        targets,
+        head_sha,
+        version,
+        phases,
+        bump,
+        release_branch,
     ))
+}
+
+/// Serialize every sealed input from an already-derived plan.
+pub(crate) fn seal_plan_bytes(contract: &Contract, plan: &ReleasePlan) -> Vec<u8> {
+    seal_bytes_inner(
+        contract,
+        &plan.targets,
+        &plan.head_sha,
+        &plan.version,
+        &plan.phases,
+        plan.bump.as_ref(),
+        plan.release_branch.as_deref(),
+    )
 }
 
 /// Produce the canonical seal pre-image bytes used by the internal sealing routine. The durable plan
@@ -1311,9 +1353,25 @@ pub fn seal_bytes(
     phases: &[PlanPhase],
     bump: Option<&BumpPlan>,
 ) -> Vec<u8> {
+    seal_bytes_inner(contract, targets, head_sha, version, phases, bump, None)
+}
+
+fn seal_bytes_inner(
+    contract: &Contract,
+    targets: &[PlanTarget],
+    head_sha: &str,
+    version: &str,
+    phases: &[PlanPhase],
+    bump: Option<&BumpPlan>,
+    release_branch: Option<&str>,
+) -> Vec<u8> {
     let input = SealInput {
         domain: SEAL_DOMAIN,
-        seal_version: SEAL_VERSION,
+        seal_version: if release_branch.is_some() {
+            NAMED_BRANCH_SEAL_VERSION
+        } else {
+            SEAL_VERSION
+        },
         contract_schema_version: contract.schema_version,
         contract,
         head_sha,
@@ -1321,6 +1379,7 @@ pub fn seal_bytes(
         targets,
         phases,
         bump,
+        release_branch,
     };
     // `to_vec` on a struct of only structs/Vecs/BTreeMaps (contract's
     // `extra_fields` is a `serde_json::Map` = `BTreeMap` without the

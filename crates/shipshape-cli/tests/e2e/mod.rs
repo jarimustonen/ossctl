@@ -67,6 +67,10 @@ impl TempRepo {
         self.dir.path()
     }
 
+    pub fn remote_path(&self) -> &Path {
+        self.remote.path()
+    }
+
     pub fn append_commit(&self, name: &str, contents: &str) {
         fs::write(self.path().join(name), contents).expect("write committed fixture file");
         self.git(&["add", name]);
@@ -137,7 +141,7 @@ impl TempRepo {
         .expect("write contract");
     }
 
-    fn git(&self, args: &[&str]) {
+    pub fn git(&self, args: &[&str]) -> String {
         let output = Command::new("git")
             .args(args)
             .current_dir(self.path())
@@ -148,6 +152,10 @@ impl TempRepo {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+        String::from_utf8(output.stdout)
+            .expect("git stdout is UTF-8")
+            .trim_end()
+            .to_owned()
     }
 }
 

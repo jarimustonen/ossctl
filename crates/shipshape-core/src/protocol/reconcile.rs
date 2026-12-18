@@ -46,6 +46,26 @@ pub struct ReconcileReport {
     pub targets: Vec<TargetReconcile>,
     /// Rollup counts across [`Self::targets`].
     pub summary: ReconcileSummary,
+    /// A separate live observation of the explicit origin branch, if selected.
+    /// Not included in the publish target counts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_branch: Option<BranchReconcile>,
+}
+
+/// Live containment evidence for a named origin branch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BranchReconcile {
+    /// Short branch name at origin.
+    pub branch: String,
+    /// The release commit once known.
+    pub release_commit: Option<String>,
+    /// The advertised origin tip, if observed.
+    pub remote_tip: Option<String>,
+    /// Whether the branch contains the release commit.
+    pub outcome: VerifyOutcome,
+    /// Explanation of a non-match.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// One published or delegated target reconciled against its destination.

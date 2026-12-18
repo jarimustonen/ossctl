@@ -98,11 +98,11 @@ pub enum ContractAction {
 pub enum ReleaseAction {
     /// Compute and seal a content-addressed release plan.
     Plan(crate::release::PlanArgs),
-    /// Execute a sealed plan, verify destinations, then fast-forward the remote default branch.
+    /// Execute a sealed plan, verify destinations, then fast-forward the selected origin branch.
     Cut(crate::release::CutArgs),
-    /// Reconcile and continue an interrupted run.
+    /// Reconcile and continue an interrupted run using its sealed plan.
     Resume(crate::release::ResumeArgs),
-    /// Read-only reconcile of a run against remote registry state.
+    /// Read-only check of release destinations and any sealed origin branch.
     Verify(crate::release::RunIdArgs),
     /// Query a run's progress (live) or post-mortem.
     Show(crate::release::RunIdArgs),

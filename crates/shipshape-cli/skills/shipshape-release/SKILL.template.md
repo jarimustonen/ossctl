@@ -150,7 +150,7 @@ second plan.
 Read the `[Unreleased]` block of `CHANGELOG.md` yourself before planning. A parallel
 merge once landed a correct-looking entry in an already-published version's section,
 which would have shipped wrong notes and rewritten a version's history; no automated
-check catches that. Confirm CI is green on the default branch too: a green local gate
+check catches that. Confirm CI is green on the release branch too: a green local gate
 runs on one host, and the tag is about to trigger release workflows on others.
 
 Have the user commit or stash uncommitted work. The engine executes in a clean checkout
@@ -201,8 +201,16 @@ renames the others.
 shipshape release plan --json --bump <LEVEL>
 ```
 
-Planning is read-only. It seals a content-addressed plan over the contract, the facts,
-and HEAD, persists it in the durable plan store, and exits. Read the warnings: they
+Planning is read-only with respect to the repository and remote. It seals a
+content-addressed plan over the contract, the facts, and HEAD, persists it in the
+durable plan store, and exits. For a requested maintenance-branch release, check
+out the exact current origin tip and add
+`--branch <BRANCH>` (for example `--bump patch --branch maintenance/0.29`). Show
+`release_branch` in the approval alongside the version and destinations. Cut and
+resume take the branch from the sealed plan, not from an extra flag or the current
+checkout. The option selects a Git branch, not separate tags or publish
+channels; check the same contract destinations before approving a maintenance
+release. Without `--branch`, the final step still uses origin's default branch. Read the warnings: they
 name a tag-only plan (no targets), an unresolved package that makes the plan uncuttable,
 a dependency between an engine-published crate and a CI-delegated one (uncuttable by
 construction, since publish runs before the tag that wakes CI), a missing tag trigger
@@ -247,9 +255,12 @@ run's `artifacts-dist-manifest` artifact, re-verifies, and says so in text outpu
 `repaired:` (with `--json` the stream shows only the target's `matches` verdict). It
 uploads nothing when anything else is missing or the manifest does not match the tag,
 and the verify error then says why; that Release needs a person.
-Advance-branch fast-forwards the remote default branch to the release commit
-and never force-pushes; if the branch diverged or the push was refused, the run stays
-resumable at that phase and the fix is to resolve the cause and resume, not to push
+Advance-branch fast-forwards only the selected branch to the release commit. For a
+named plan the engine checks the origin tip before publication and tag push. A
+retry may continue from a tip that already contains the journalled bump or a
+release commit observed at a destination. It will not overwrite a changed tip
+or recreate a deleted branch. If a branch push is refused, the run stays
+resumable at that phase. Resolve the cause and resume; do not rewind a branch
 or retag by hand.
 
 ### When something goes wrong
@@ -267,7 +278,10 @@ shipshape release resume <RUN_ID> --json
 shipshape release abandon <RUN_ID> --json
 ```
 
-`verify` is a read-only reconcile against the registries. `resume` reconciles and
+`verify` reconciles destinations without writing. For a named-branch run it also
+reports `data.release_branch` with the live origin tip and whether it contains the
+release commit. If ancestry is unknown because the tip is not present locally,
+fetch the named branch and retry. `resume` reconciles and
 continues from the journal, executing the stored plan against a clean checkout of the
 sealed commit, so it survives a code fix moving HEAD. It refuses on a target whose
 remote state is `unknown`; `--allow-unverified` trusts the journal for such targets
@@ -288,6 +302,6 @@ information they need most.
 A bootstrap is done when a fresh `shipshape audit --json` reports the core complete
 and the user has seen what remains. A cut is done when `shipshape release show` reports
 the run terminal and complete: every target observed at its destination, the tag
-pushed, and the remote default branch containing the release commit. Throughout,
+pushed, and the selected origin branch containing the release commit. Throughout,
 `shipshape contract validate --json` exits zero, because nothing in this flow edits
 the contract.

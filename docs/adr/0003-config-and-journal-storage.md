@@ -98,6 +98,14 @@ resume idempotent: if a crash loses the local event, the retry observes that the
 selected remote branch already contains the release commit and records the missing
 evidence without rewriting history.
 
+A named-branch cut starts a v7 journal: `run_created` includes the explicit
+`release_branch` and the sealed `head_sha`, before any publication. A v6 reader
+must refuse it rather than resume with default-branch semantics. The final phase
+records `release_branch_advanced` as containment evidence. Resume requires the
+authenticated named plan; `release verify` can observe the branch read-only from
+the journal and reports it separately from target counts. Runs without an
+explicit branch retain v6 events and the existing default-branch facts.
+
 ## Amendment — 2026-08-17: durable sealed plan store
 
 `release plan` also writes its content-addressed approval document to

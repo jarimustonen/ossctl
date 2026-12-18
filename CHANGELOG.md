@@ -10,6 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `shipshape release plan --branch <name>` seals an existing `origin` branch for a maintenance release. Cut and resume recheck that branch and fast-forward only it after destination verification; `release verify` reports its live state. Omitting `--branch` keeps the default-branch workflow.
+
 ### Changed
 
 ### Fixed

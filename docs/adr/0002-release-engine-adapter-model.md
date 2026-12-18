@@ -235,6 +235,28 @@ published but the default branch stayed at the old version, causing the next pla
 compute an already-published version. Adding a barrier changes approved execution
 semantics, so `SEAL_VERSION` advances from 9 to 10.
 
+## Amendment — verified cuts from named maintenance branches
+
+`shipshape release plan --bump patch --branch maintenance/0.29` requires local
+`HEAD` to be the exact current tip of that short branch name at origin's push
+endpoint. Cut re-derives the plan and checks the live tip before creating a run.
+The coordinator rechecks the branch before publish and before pushing the tag.
+Resume uses the stored plan and rechecks the same branch even from a different
+checkout. If the tip has moved, it must already contain the release commit. For
+an engine bump, the journalled bump commit is the evidence, so a held-tag wrapper
+can advance the branch before authorizing the tag. For a release without a bump,
+require a publish receipt (recorded or adopted from the registry) or the exact
+remote tag resolving to the sealed commit. This covers a publish or tag push
+that succeeded before the journal recorded it without accepting unrelated drift.
+
+The named branch is part of the v12 seal; existing default-branch plans retain
+v11 bytes. Advancement still comes after destination verification. For a named
+branch, it accepts existing containment or proves the release commit descends
+from the sealed tip and uses a Git lease on that exact old ref value. The lease
+prevents a concurrent change or deletion from turning the planned fast-forward
+into a different update, and the ancestry check rules out non-fast-forwards.
+No named-branch step resolves or updates origin's default branch implicitly.
+
 ## Amendment (2026-08-17) — publish-none: the tag-only cut, a THIRD Release disposition
 
 A repo may legitimately publish **nothing**: a private, never-published service that is

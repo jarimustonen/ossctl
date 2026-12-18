@@ -89,6 +89,10 @@ pub struct ReleasePlan {
     /// before this field existed — the `--bump` path is a strict, additive superset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bump: Option<BumpPlan>,
+    /// Explicit short name of the origin branch whose tip is sealed by `head_sha`.
+    /// Absent plans keep resolving origin's default branch at advancement time.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release_branch: Option<String>,
     /// The Homebrew tap repo (`owner/repo`) the cut's generated formula is
     /// pushed to, or `null` when the contract configured none. Copied verbatim
     /// from the (already content-addressed) normalized contract's

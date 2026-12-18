@@ -1028,6 +1028,50 @@ impl RealTagger {
         }
     }
 
+    /// Validate a literal short branch name, not a revision expression or refspec.
+    fn named_branch_ref(&self, branch: &str) -> io::Result<String> {
+        let reference = format!("refs/heads/{branch}");
+        let invalid = || {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid release branch {branch:?}: expected a short git branch name"),
+            )
+        };
+        if branch.starts_with('-') || branch.starts_with("refs/") || branch == "@" {
+            return Err(invalid());
+        }
+        if !self
+            .run("git", &["check-ref-format", &reference])?
+            .status
+            .success()
+        {
+            return Err(invalid());
+        }
+        Ok(reference)
+    }
+
+    fn origin_push_url(&self) -> io::Result<String> {
+        // Observe the endpoint that will actually receive pushes. A multi-push
+        // origin has no single branch tip to seal or update atomically.
+        let remote = Self::check(
+            self.run("git", &["remote", "get-url", "--push", "--all", "origin"])?,
+            "resolve origin push URL",
+        )?;
+        let urls = String::from_utf8_lossy(&remote.stdout);
+        let mut urls = urls.lines();
+        let url = urls
+            .next()
+            .filter(|url| !url.is_empty())
+            .ok_or_else(|| io::Error::other("origin has no push URL"))?;
+        if urls.next().is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "named releases require a single origin push URL",
+            ));
+        }
+        Ok(url.into())
+    }
+
     /// The commit a local tag resolves to (`git rev-parse <tag>^{commit}`), or
     /// `None` if the tag does not exist. Used to make [`Self::create_tag`]
     /// idempotent: an already-present tag at the sealed commit is success, one
@@ -1072,6 +1116,15 @@ impl Tagger for RealTagger {
         let refspec = format!("refs/tags/{tag}:refs/tags/{tag}");
         let out = self.run("git", &["push", "origin", &refspec])?;
         Self::check(out, "git push")?;
+        Ok(())
+    }
+
+    fn push_named_release_tag(&self, tag: &str) -> io::Result<()> {
+        let refspec = format!("refs/tags/{tag}:refs/tags/{tag}");
+        Self::check(
+            self.run("git", &["push", "--no-follow-tags", "origin", &refspec])?,
+            "git push",
+        )?;
         Ok(())
     }
 
@@ -1134,6 +1187,83 @@ impl Tagger for RealTagger {
         Ok(())
     }
 
+    fn branch_tip(&self, branch: &str) -> io::Result<Option<String>> {
+        let branch_ref = self.named_branch_ref(branch)?;
+        let url = self.origin_push_url()?;
+        let result = Self::check(
+            self.run("git", &["ls-remote", "--refs", "--", &url, &branch_ref])?,
+            &format!("observe origin/{branch}"),
+        )?;
+        exact_remote_ref(&result.stdout, &branch_ref)
+    }
+
+    fn remote_tag_commit(&self, tag: &str) -> io::Result<Option<String>> {
+        let tag_ref = format!("refs/tags/{tag}");
+        let peeled = format!("{tag_ref}^{{}}");
+        let url = self.origin_push_url()?;
+        let result = Self::check(
+            self.run("git", &["ls-remote", "--", &url, &tag_ref, &peeled])?,
+            &format!("observe origin tag {tag}"),
+        )?;
+        match exact_remote_ref(&result.stdout, &peeled)? {
+            Some(sha) => Ok(Some(sha)),
+            None => exact_remote_ref(&result.stdout, &tag_ref),
+        }
+    }
+
+    fn commit_contains(&self, commit: &str, ancestor: &str) -> io::Result<bool> {
+        // The lease will accept an exact old tip; use actual commit parents, not
+        // a graph changed by local replacement refs or grafts.
+        let output = Command::new("git")
+            .args([
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                ancestor,
+                commit,
+            ])
+            .current_dir(&self.root)
+            .stdin(Stdio::null())
+            .env("GIT_GRAFT_FILE", "")
+            .output()?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Self::check(output, "git merge-base --is-ancestor").map(|_| false),
+        }
+    }
+
+    fn advance_named_branch(&self, branch: &str, base: &str, commit: &str) -> io::Result<()> {
+        let branch_ref = self.named_branch_ref(branch)?;
+        let tip = self.branch_tip(branch)?.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("origin/{branch} no longer exists"),
+            )
+        })?;
+        if tip == commit || (tip != base && self.commit_contains(&tip, commit)?) {
+            return Ok(());
+        }
+        if tip != base {
+            return Err(io::Error::other(format!("origin/{branch} moved from sealed commit {base} to {tip}; it will not be overwritten")));
+        }
+        // Prove the exact leased update is a fast-forward, ignoring replace refs.
+        // The lease pins the old ref even if it is deleted or rewound between
+        // observation and push. It cannot authorize rewriting any other commit.
+        if !self.commit_contains(commit, base)? {
+            return Err(io::Error::other(
+                "release commit must descend from the sealed origin branch tip",
+            ));
+        }
+        let lease = format!("--force-with-lease={branch_ref}:{base}");
+        let refspec = format!("{commit}:{branch_ref}");
+        Self::check(
+            self.run("git", &["push", "--porcelain", "--no-follow-tags", &lease, "origin", &refspec])?,
+            &format!("fast-forward origin/{branch} from sealed tip {base}; check branch protection, permissions or a concurrent branch update, then run `shipshape release resume <run_id>`"),
+        )?;
+        Ok(())
+    }
+
     fn create_github_release(&self, tag: &str, title: &str) -> io::Result<Option<String>> {
         // Idempotent resume: if the Release already exists, return its URL rather
         // than failing on a duplicate `gh release create`.
@@ -1161,6 +1291,25 @@ impl Tagger for RealTagger {
         let url = String::from_utf8_lossy(&out.stdout).trim().to_string();
         Ok((!url.is_empty()).then_some(url))
     }
+}
+
+/// Match the complete ref, not a suffix matched by ls-remote's glob pattern.
+fn exact_remote_ref(output: &[u8], wanted: &str) -> io::Result<Option<String>> {
+    for line in output.split(|byte| *byte == b'\n') {
+        let mut fields = line.splitn(2, |byte| *byte == b'\t');
+        let (Some(sha), Some(reference)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if reference == wanted.as_bytes() {
+            if matches!(sha.len(), 40 | 64) && sha.iter().all(u8::is_ascii_hexdigit) {
+                return Ok(Some(String::from_utf8_lossy(sha).into_owned()));
+            }
+            return Err(io::Error::other(format!(
+                "origin returned an invalid object id for {wanted}"
+            )));
+        }
+    }
+    Ok(None)
 }
 
 /// The real durable release-journal store, backing the [`JournalStore`] port with

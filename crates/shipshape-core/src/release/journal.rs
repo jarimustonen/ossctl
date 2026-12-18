@@ -55,7 +55,7 @@ use std::path::{Path, PathBuf};
 use crate::ports::{Clock, GitRepo, IdGen, JournalLock, JournalStore};
 use crate::protocol::journal::{
     EventKind, JournalEvent, Phase, PhaseOutcome, PhaseRecord, RunState, RunStatus,
-    JOURNAL_SCHEMA_VERSION,
+    JOURNAL_SCHEMA_VERSION, NAMED_BRANCH_JOURNAL_SCHEMA_VERSION,
 };
 
 /// Resolved on-disk locations for a repo's release journals.
@@ -202,6 +202,7 @@ pub fn apply(state: &mut RunState, event: &JournalEvent) {
             targets,
             head_sha,
             bump,
+            release_branch,
         } => {
             state.run_id.clone_from(run_id);
             state.plan_id.clone_from(plan_id);
@@ -209,6 +210,10 @@ pub fn apply(state: &mut RunState, event: &JournalEvent) {
             state.targets.clone_from(targets);
             state.head_sha.clone_from(head_sha);
             state.bump_inputs.clone_from(bump);
+            state.release_branch.clone_from(release_branch);
+            if release_branch.is_some() {
+                state.schema_version = event.schema_version;
+            }
             state.created_ts = event.ts;
             state.terminal_phase = Some(match event.schema_version {
                 0 | 1 => Phase::Tag,
@@ -286,6 +291,12 @@ pub fn apply(state: &mut RunState, event: &JournalEvent) {
         }
         EventKind::DefaultBranchAdvanced { branch, commit } => {
             state.default_branch = Some(crate::protocol::journal::DefaultBranchState {
+                branch: branch.clone(),
+                commit: commit.clone(),
+            });
+        }
+        EventKind::ReleaseBranchAdvanced { branch, commit } => {
+            state.release_branch_advanced = Some(crate::protocol::journal::DefaultBranchState {
                 branch: branch.clone(),
                 commit: commit.clone(),
             });
@@ -379,6 +390,27 @@ pub fn read_events(store: &dyn JournalStore, path: &Path) -> io::Result<Vec<Jour
                 ),
             )
         })?;
+        if let EventKind::RunCreated {
+            release_branch,
+            head_sha,
+            ..
+        } = &event.kind
+        {
+            let invalid = match release_branch.as_deref() {
+                Some(branch) => {
+                    event.schema_version < NAMED_BRANCH_JOURNAL_SCHEMA_VERSION
+                        || branch.is_empty()
+                        || head_sha.is_none()
+                }
+                None => event.schema_version == NAMED_BRANCH_JOURNAL_SCHEMA_VERSION,
+            };
+            if invalid {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, format!(
+                    "release journal {}: line {} has invalid named-branch creation facts for schema {}",
+                    path.display(), idx + 1, event.schema_version,
+                )));
+            }
+        }
         events.push(event);
     }
     events.sort_by_key(|e| e.seq);
@@ -616,7 +648,7 @@ impl<'a> Journal<'a> {
         lock: Box<dyn JournalLock>,
     ) -> io::Result<Self> {
         Self::create_inner_locked(
-            store, clock, idgen, paths, plan_id, version, targets, None, None, lock,
+            store, clock, idgen, paths, plan_id, version, targets, None, None, None, lock,
         )
     }
 
@@ -644,6 +676,41 @@ impl<'a> Journal<'a> {
             targets,
             Some(head_sha),
             Some(bump),
+            None,
+            lock,
+        )
+    }
+
+    /// Create a named-branch run. The required branch fact is atomic with run
+    /// creation; a reader without v7 support must refuse even an interrupted cut.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_named_branch_locked(
+        store: &'a dyn JournalStore,
+        clock: &'a dyn Clock,
+        idgen: &dyn IdGen,
+        paths: JournalPaths,
+        plan: &crate::protocol::plan::ReleasePlan,
+        targets: Vec<String>,
+        bump: Option<crate::protocol::journal::BumpInputs>,
+        lock: Box<dyn JournalLock>,
+    ) -> io::Result<Self> {
+        let branch = plan.release_branch.clone().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "named run requires a sealed release branch",
+            )
+        })?;
+        Self::create_inner_locked(
+            store,
+            clock,
+            idgen,
+            paths,
+            plan.plan_id.clone(),
+            plan.version.clone(),
+            targets,
+            Some(plan.head_sha.clone()),
+            bump,
+            Some(branch),
             lock,
         )
     }
@@ -662,7 +729,7 @@ impl<'a> Journal<'a> {
     ) -> io::Result<Self> {
         let lock = store.lock_exclusive(&paths.lock_file())?;
         Self::create_inner_locked(
-            store, clock, idgen, paths, plan_id, version, targets, head_sha, bump, lock,
+            store, clock, idgen, paths, plan_id, version, targets, head_sha, bump, None, lock,
         )
     }
 
@@ -677,6 +744,7 @@ impl<'a> Journal<'a> {
         targets: Vec<String>,
         head_sha: Option<String>,
         bump: Option<crate::protocol::journal::BumpInputs>,
+        release_branch: Option<String>,
         lock: Box<dyn JournalLock>,
     ) -> io::Result<Self> {
         let run_id = idgen.new_id();
@@ -695,6 +763,7 @@ impl<'a> Journal<'a> {
             targets,
             head_sha,
             bump,
+            release_branch,
         })?;
         Ok(journal)
     }
@@ -781,7 +850,17 @@ impl<'a> Journal<'a> {
     /// serialize.
     pub fn append(&mut self, kind: EventKind) -> io::Result<&RunState> {
         let event = JournalEvent {
-            schema_version: JOURNAL_SCHEMA_VERSION,
+            schema_version: if matches!(
+                &kind,
+                EventKind::RunCreated {
+                    release_branch: Some(_),
+                    ..
+                }
+            ) {
+                NAMED_BRANCH_JOURNAL_SCHEMA_VERSION
+            } else {
+                self.state.schema_version
+            },
             seq: self.state.applied_seq + 1,
             ts: self.clock.now_unix(),
             idempotency_key: kind.idempotency_key(),
@@ -1001,6 +1080,7 @@ mod tests {
                 targets: vec!["cargo".into(), "npm".into()],
                 head_sha: None,
                 bump: None,
+                release_branch: None,
             },
             EventKind::PhaseEntered {
                 phase: Phase::DryRun,
@@ -1024,7 +1104,7 @@ mod tests {
             .into_iter()
             .enumerate()
             .map(|(i, kind)| JournalEvent {
-                schema_version: JOURNAL_SCHEMA_VERSION,
+                schema_version: crate::protocol::journal::DEFAULT_JOURNAL_SCHEMA_VERSION,
                 seq: (i + 1) as u64,
                 ts: 1000 + i as u64,
                 idempotency_key: kind.idempotency_key(),
@@ -1110,7 +1190,7 @@ mod tests {
         // the later receipt wins deterministically.
         let mut state = RunState::empty();
         let mk = |seq: u64, kind: EventKind| JournalEvent {
-            schema_version: JOURNAL_SCHEMA_VERSION,
+            schema_version: crate::protocol::journal::DEFAULT_JOURNAL_SCHEMA_VERSION,
             seq,
             ts: seq,
             idempotency_key: kind.idempotency_key(),
@@ -1127,6 +1207,7 @@ mod tests {
                     targets: vec!["cargo".into()],
                     head_sha: None,
                     bump: None,
+                    release_branch: None,
                 },
             ),
         );
@@ -1190,7 +1271,7 @@ mod tests {
         // `github_release` false (coordinator-release-vs-cargo-dist-ownership).
         let mut state = RunState::empty();
         let mk = |seq: u64, kind: EventKind| JournalEvent {
-            schema_version: JOURNAL_SCHEMA_VERSION,
+            schema_version: crate::protocol::journal::DEFAULT_JOURNAL_SCHEMA_VERSION,
             seq,
             ts: seq,
             idempotency_key: kind.idempotency_key(),
@@ -1250,7 +1331,7 @@ mod tests {
             apply(
                 state,
                 &JournalEvent {
-                    schema_version: JOURNAL_SCHEMA_VERSION,
+                    schema_version: crate::protocol::journal::DEFAULT_JOURNAL_SCHEMA_VERSION,
                     seq,
                     ts: 9000 + seq,
                     idempotency_key: format!("phase_completed:{}", phase.as_str()),
@@ -1326,7 +1407,7 @@ mod tests {
         apply(
             &mut state,
             &JournalEvent {
-                schema_version: JOURNAL_SCHEMA_VERSION,
+                schema_version: crate::protocol::journal::DEFAULT_JOURNAL_SCHEMA_VERSION,
                 seq,
                 ts: 9000,
                 idempotency_key: "run_abandoned".into(),
@@ -1428,7 +1509,7 @@ mod tests {
         let mut next = |kind: EventKind| {
             seq += 1;
             JournalEvent {
-                schema_version: JOURNAL_SCHEMA_VERSION,
+                schema_version: crate::protocol::journal::DEFAULT_JOURNAL_SCHEMA_VERSION,
                 seq,
                 ts: 9000 + seq,
                 idempotency_key: kind.idempotency_key(),

@@ -16,7 +16,7 @@ use crate::protocol::plan::{
     BumpLevel, BumpPlan, ChangelogFinalizePlan, PinRewrite, PlanPhase, PlanTarget, ReleasePlan,
 };
 use crate::release::journal::JournalPaths;
-use crate::release::plan::{seal_bytes, seal_id_from_bytes};
+use crate::release::plan::{seal_id_from_bytes, seal_plan_bytes, NAMED_BRANCH_SEAL_VERSION};
 
 /// A plan-store failure. Corruption has a stable discriminator so CLI callers never
 /// mistake a damaged local approval artifact for a missing legacy plan.
@@ -90,14 +90,7 @@ impl PlanStore {
     /// Create a document if absent. A same-byte retry is a no-op; any other
     /// content under the same address is an integrity violation.
     pub fn save(&self, plan: &ReleasePlan, contract: &Contract) -> Result<(), PlanStoreError> {
-        let preimage = seal_bytes(
-            contract,
-            &plan.targets,
-            &plan.head_sha,
-            &plan.version,
-            &plan.phases,
-            plan.bump.as_ref(),
-        );
+        let preimage = seal_plan_bytes(contract, plan);
         let bytes = serde_json::to_vec(&StoredPlan {
             plan,
             seal_preimage: String::from_utf8(preimage).expect("canonical JSON is UTF-8"),
@@ -163,11 +156,40 @@ impl PlanStore {
         if seal_id_from_bytes(preimage.as_bytes()) != plan_id {
             return Err(corrupt(plan_id, "seal hash does not match filename"));
         }
-        let plan = decode_plan(
-            doc.get("plan")
-                .ok_or_else(|| corrupt(plan_id, "missing plan"))?,
-            plan_id,
-        )?;
+        let sealed: Value = serde_json::from_str(preimage)
+            .map_err(|e| corrupt(plan_id, format!("invalid seal_preimage: {e}")))?;
+        let public = doc
+            .get("plan")
+            .ok_or_else(|| corrupt(plan_id, "missing plan"))?;
+        // Branch presence selects the named policy, not the version number;
+        // a future default-plan format may use the same version number.
+        if sealed.get("release_branch").is_some() || public.get("release_branch").is_some() {
+            if sealed.get("seal_version").and_then(Value::as_u64)
+                != Some(u64::from(NAMED_BRANCH_SEAL_VERSION))
+                || sealed
+                    .get("release_branch")
+                    .and_then(Value::as_str)
+                    .is_none()
+            {
+                return Err(corrupt(plan_id, "invalid named-branch seal"));
+            }
+            for field in [
+                "release_branch",
+                "head_sha",
+                "version",
+                "targets",
+                "phases",
+                "bump",
+            ] {
+                if sealed.get(field) != public.get(field) {
+                    return Err(corrupt(
+                        plan_id,
+                        format!("{field} does not match the named-branch seal"),
+                    ));
+                }
+            }
+        }
+        let plan = decode_plan(public, plan_id)?;
         if plan.plan_id != plan_id {
             return Err(corrupt(plan_id, "plan_id does not match filename"));
         }
@@ -378,6 +400,10 @@ fn decode_plan(v: &Value, id: &str) -> Result<ReleasePlan, PlanStoreError> {
         targets,
         phases,
         bump,
+        release_branch: v
+            .get("release_branch")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         homebrew_tap: v
             .get("homebrew_tap")
             .and_then(Value::as_str)
